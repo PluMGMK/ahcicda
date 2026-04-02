@@ -1,6 +1,223 @@
         .model tiny
 	.586p
 
+; constants
+SATA_SIG_ATAPI		EQU 0EB140101H
+SATACAP_ID		EQU 12H
+
+COOKED_SECTOR_SIZE	EQU 800H	; 2048 bytes
+RAW_SECTOR_SIZE		EQU 930H
+
+ATA_PACKET_CMD		EQU 0A0H
+ATA_FEATURE_DMA		EQU 1
+
+HBA_PxCMD_ST		EQU 0001H	; start
+HBA_PxCMD_CLO		EQU 0008H	; command list override
+HBA_PxCMD_FRE		EQU 0010H	; FIS receive enable
+HBA_PxCMD_FR		EQU 4000H	; FIS receive running
+HBA_PxCMD_CR		EQU 8000H	; command list running
+
+HBA_PxIS_TFES		EQU 1 SHL 30	; task file error status
+
+FIS_TYPE_REG_H2D	EQU 027H	; Register FIS - host to device
+FIS_TYPE_REG_D2H	EQU 034H	; Register FIS - device to host
+FIS_TYPE_DMA_ACT	EQU 039H	; DMA activate FIS - device to host
+FIS_TYPE_DMA_SETUP	EQU 041H	; DMA setup FIS - bidirectional
+FIS_TYPE_DATA		EQU 046H	; Data FIS - bidirectional
+FIS_TYPE_BIST		EQU 058H	; BIST activate FIS - bidirectional
+FIS_TYPE_PIO_SETUP	EQU 05FH	; PIO setup FIS - device to host
+FIS_TYPE_DEV_BITS	EQU 0A1H	; Set device bits FIS - device to host
+
+ATAPI_REQUEST_SENSE	EQU 03H		; request sense information
+ATAPI_READ		EQU 28H		; read "user data" of sectors
+ATAPI_GET_EVTSTAT_NOTIF	EQU 4AH		; get event status notification
+
+ATAPI_EVTSTAT_PMGMT	EQU 04H		; power management class events
+ATAPI_EVTSTAT_MEDSTAT	EQU 10H		; media status class events
+ATAPI_EVTSTAT_DEVBUSY	EQU 40H		; device busy class events
+ATAPI_MEDSTAT_NOEVENT	EQU 0		; media status unchanged
+ATAPI_MEDSTAT_EJECTREQ	EQU 1		; user has pressed eject button
+ATAPI_MEDSTAT_NEWMEDIA	EQU 2		; new media received, ready to access
+ATAPI_MEDSTAT_REMOVAL	EQU 3		; media has been removed
+
+; structures
+SATACAP	STRUC	; SATA capability registers in PCI config space
+	CID	DB SATACAP_ID
+	NEXT	DB ?
+	REV	DB ?	; upper nibble = maj rev, lower = min rev
+		DB ?
+	BARINFO	DD ?
+SATACAP	ENDS
+
+HBA_MEM	STRUC
+	CAP	DD ?	; host capability
+	GHC	DD ?	; global host control
+	IS	DD ?	; interrupt status
+	PI	DD ?	; port implemented
+	VS	DD ?	; version
+	CCC_CTL	DD ?	; command completion coalescing control
+	CCC_PTS	DD ?	; command completion coalescing ports
+	EM_LOC	DD ?	; enclosure management location
+	EM_CTL	DD ?	; enclosure management control
+	CAP2	DD ?	; host capabilities extended
+	BOHC	DD ?	; BIOS/OS handoff control and status
+	RSV	DB (0A0h - 2Ch) DUP (?)
+	VENDOR	DB (100h - 0A0h) DUP (?)
+	PORTS	DB ?
+HBA_MEM	ENDS
+
+HBA_PRT	STRUC
+	CLB	DQ ?	; command list base address, kiB-aligned
+	FB	DQ ?	; FIS base address, 256-byte-aligned
+	IS	DD ?	; interrupt status
+	IE	DD ?	; interrupt enable
+	CMD	DD ?	; command and status
+	RSV0	DD ?
+	TFD	DD ?	; task file data
+	SIG	DD ?	; signature
+	SSTS	DD ?	; SATA status
+	SCTL	DD ?	; SATA control
+	SERR	DD ?	; SATA error
+	SACT	DD ?	; SATA active
+	CI	DD ?	; command issue
+	SNTF	DD ?	; SATA notification
+	FBS	DD ?	; FIS-based switch control
+	RSV1	DD 11 DUP (?)
+	VENDOR	DD 4 DUP (?) 
+HBA_PRT	ENDS
+
+CMD_HDR	STRUC
+	CFL_AWP	DB ?	; first byte is four fields in one
+	RBC_PRT	DB ?	; likewise second byte
+	PRDTL	DW ?	; PRDT length in entries
+	PRDBC	DD ?	; PRD byte count transferred
+	CTBA	DQ ?	; command table descriptor base address
+	RSV1	DD 4 DUP (?)
+CMD_HDR	ENDS
+
+CMD_TBL	STRUC
+	CFIS	DB 64 DUP (?)	; command FIS
+	ACMD	DB 16 DUP (?)	; ATAPI command
+	RSV	DB 48 DUP (?)
+	PRDT	DB ?
+CMD_TBL	ENDS
+
+FIS_REG_H2D	STRUC
+	FISTYPE	DB FIS_TYPE_REG_H2D
+	PMP_C	DB ?	; port multiplier port, upper bit = command (vs control)
+	COMMAND	DB ?
+	FEAT_L	DB ?	; low byte of feature reg
+	LBAL_DV	DD ?	; lower three bytes of LBA, and device reg
+	LBAH_FH	DD ?	; upper three bytes of LBA, and upper of feature reg
+	COUNT	DW ?
+	ICC	DB ?	; isochronous command completion
+	CONTROL	DB ?
+	RSV1	DD 4 DUP (?)
+FIS_REG_H2D	ENDS
+
+PRDT_ENTRY	STRUC
+	DBA	DQ ?	; data base address
+	RSV0	DD ?
+	DBC_I	DD ?	; data byte count
+PRDT_ENTRY	ENDS
+
+ATAPI_READ_CMD		STRUC
+	OPCODE	DB ATAPI_READ
+		DB ?
+	LBA_BE	DD ?	; BIG-ENDIAN logical block address
+		DB ?
+	LEN_BE	DW ?	; BIG-ENDIAN transfer length in sectors
+		DB 3 DUP (?); padding
+ATAPI_READ_CMD		ENDS
+
+ATAPI_REQUEST_SENSE_CMD	STRUC
+	OPCODE	DB ATAPI_REQUEST_SENSE
+	LUN	DB ?	; Logical Unit field
+		DW ?	; reserved
+	ALLOCL	DB ?	; allocation length
+	LFNV	DB ?	; link / flag / vendor
+		DW 3 DUP (?); padding
+ATAPI_REQUEST_SENSE_CMD	ENDS
+
+ATAPI_REQSEN_DATA	STRUC
+	ERR_VAL	DB ?	; error code / valid bit
+	SEGNUM	DB ?
+	SKEY_IL	DB ?	; sense key / illegal length indicator bit
+	INFO	DD ?
+	ADDSLEN	DB ?	; additional sense length
+ATAPI_REQSEN_DATA	ENDS
+
+ATAPI_EVTSTAT_NOTIF_CMD	STRUC
+	OPCODE	DB ATAPI_GET_EVTSTAT_NOTIF
+	I_LUN	DB ?	; immediate bit / Logical Unit field
+		DW ?	; reserved
+	CLREQ	DB ?	; notification class request
+		DW ?	; reserved
+	LLENH	DB ?	; event list length high byte (big-endian)
+	LLENL	DB ?	; event list length low byte (big-endian)
+	LFNV	DB ?	; link / flag / NACA / vendor
+		DW ?	; padding
+ATAPI_EVTSTAT_NOTIF_CMD	ENDS
+
+ATAPI_EVTSTAT_HDR	STRUC
+	LEN	DW ?	; BIG-ENDIAN!
+	CLASS	DB ?	; MSB = NEA
+	CLASSES	DB ?	; supported classes bitfield
+	DATA	DD ?
+ATAPI_EVTSTAT_HDR	ENDS
+
+ATAPI_MEDSTAT_DATA	STRUC
+	; appears at offset DATA of above structure
+	STATUS	DB ?
+	PWRSTAT	DB ?
+	SLOT1	DB ?	; first applicable slot
+	SLOTN	DB ?	; last applicable slot
+ATAPI_MEDSTAT_DATA	ENDS
+
+; bitfields
+; for BARINFO:
+BARLOC	EQU	0Fh	; BAR location in PCI address space, in DWORDS
+BAROFST	EQU	0FFFFF0h; offset of index-data pair within BAR, in DWORDS
+; possible values for BARLOC
+BARLOC0	EQU	0100B	; BAR0
+BARLOC1	EQU	0101B	; BAR1
+BARLOC2	EQU	0110B	; BAR2
+BARLOC3	EQU	0111B	; BAR3
+BARLOC4	EQU	1000B	; BAR4
+BARLOC5	EQU	1001B	; BAR5
+BARHERE	EQU	1111B	; index-data pair is right here in PCI config space
+; for GHC:
+GHC_AE	EQU	1 SHL 31; BIOS has initialized controller in AHCI mode
+; for TFD:
+TFD_BSY	EQU	80H	; interface is busy
+TFD_DRQ	EQU	08H	; data transfer requested
+TFD_ERR	EQU	01H	; error during transfer
+; for SSTS:
+IPM	EQU	0F00h	; interface power management field
+SPD	EQU	00F0h	; current interface speed field
+DET	EQU	000Fh	; device detected field
+; for CFL_AWP:
+CFL_FLD	EQU	1FH	; command FIS length in DWORDS
+ISATAPI	EQU	20H	; ATAPI command if flag set
+ISWRITE	EQU	40H	; host to device if set, device to host if clear
+ISPREF	EQU	80H	; prefetchable
+; for RBC_PRT:
+RESET	EQU	01H
+BIST	EQU	02H
+CLRBUSY	EQU	04H
+PMP_FLD	EQU	0F0H	; port multiplier port
+; bit shift required to get PRDTL in with the other two (2 bytes = 16 bits):
+PRDTLSH	EQU	(CMD_HDR.PRDTL - CMD_HDR.CFL_AWP) SHL 3
+; for PMP_C:
+CMDBIT	EQU	80H	; 1 = command, 0 = control
+; for DBC_I:
+DBC_INT	EQU	1 SHL 31; interrupt on completion of PRDT entry
+; for I_LUN:
+IMMED	EQU	1
+; for SKEY_IL:
+SKEY_FD	EQU	0FH	; lower four bits are sense key
+ILI	EQU	20H	; illegal length indicator
+
 CODE    SEGMENT
 	ASSUME  CS:CODE
         ORG     0
@@ -33,12 +250,12 @@ NOUNIT: SUB     AH,AH
 	MOV     AL,DS:[BX+2]
         ADD     AL,AL
         JC      HIGHV
-        CMP     AL,30
+        CMP     AL,TOT_LOVEC
         JNC     ERROR3
 	MOV     SI,OFFSET VECTOR
 LOWVEC: ADD     SI,AX
         JMP     WORD PTR CS:[SI]
-HIGHV:  CMP     AL,6
+HIGHV:  CMP     AL,TOT_HIVEC
         JNC     ERROR3
         MOV     SI,OFFSET VECT2
         JMP     LOWVEC
@@ -60,7 +277,7 @@ EXIT1:  LDS     BX,DWORD PTR CS:[HDROFF]
 
 IOCTLI: LES     SI,FAR PTR DS:[BX+14]
         MOV     AL,ES:[SI]
-        CMP     AL,10
+        CMP     AL,(TOT_IVEC SHR 1)
         JNC     ERROR3
         MOV     DI,OFFSET IVEC
 IOCTL:  ADD     AL,AL
@@ -75,23 +292,23 @@ GETHDR: MOV     WORD PTR ES:[SI+1],0
 DEVST:  MOV     DWORD PTR ES:[SI+1],2           ;DOOR LOCK ? OPEN=1 UNLOCK=2
         JMP     EXIT
 
-SECSIZ: MOV     WORD PTR ES:[SI+2],2048
+SECSIZ: MOV     WORD PTR ES:[SI+2],COOKED_SECTOR_SIZE
         JMP     EXIT
 
 MEDIA:
         PUSH    SI
         CALL    SETUP
         MOV     EAX,EDI
-        ADD     EAX,40H
-        MOV     ECX,14AH
+        ADD     EAX,CMD_TBL.ACMD + ATAPI_EVTSTAT_NOTIF_CMD.OPCODE
+        MOV     ECX,ATAPI_GET_EVTSTAT_NOTIF OR (IMMED SHL 8)
         CALL    PUTMEM
         MOV     EAX,EDI
-        ADD     EAX,44H
-        MOV     ECX,10H
+        ADD     EAX,CMD_TBL.ACMD + ATAPI_EVTSTAT_NOTIF_CMD.CLREQ
+        MOV     ECX,ATAPI_EVTSTAT_MEDSTAT
         CALL    PUTMEM
         MOV     EAX,EDI
-        ADD     EAX,48H
-        MOV     ECX,8
+        ADD     EAX,CMD_TBL.ACMD + ATAPI_EVTSTAT_NOTIF_CMD.LLENL
+        MOV     ECX,SIZE ATAPI_EVTSTAT_HDR
         CALL    PUTMEM
         CALL    REQ8
         POP     SI
@@ -100,7 +317,7 @@ MEDIA:
         PUSH    DS
         MOV     AX,CS:[BUFFSEG]
         MOV     DS,AX
-        MOV     AX,DS:[4]
+        MOV     AX,WORD PTR DS:[ATAPI_EVTSTAT_HDR.DATA + ATAPI_MEDSTAT_DATA.STATUS]
         POP     DS
         AND     AL,AL
         JNZ     MEDCHG
@@ -116,9 +333,9 @@ MEDEND: PUSH    SI
         PUSH    DS
         MOV     AX,CS:[BUFFSEG]
         MOV     DS,AX
-        MOV     AL,DS:[2]
+        MOV     AL,DS:[ATAPI_REQSEN_DATA.SKEY_IL]
         POP     DS
-        AND     AL,15
+        AND     AL,SKEY_FD
         JZ      EXIT
         MOV     BYTE PTR ES:[SI+1],0
         CMP     AL,6
@@ -141,25 +358,25 @@ READLP: CMP     WORD PTR CS:[SECCNT],0
         JZ      EXIT
         CALL    SETUP
         MOV     EAX,EDI
-        ADD     EAX,40H
+        ADD     EAX,CMD_TBL.ACMD + ATAPI_READ_CMD.OPCODE
         MOV     ECX,CS:[SECTOR]
         SHR     ECX,16
         XCHG    CL,CH
         SHL     ECX,16
-        MOV     CX,28H
+        MOV     CX,ATAPI_READ
         CALL    PUTMEM
         MOV     EAX,EDI
-        ADD     EAX,44H
+        ADD     EAX,CMD_TBL.ACMD + ATAPI_READ_CMD.LBA_BE + 2
         MOVZX   ECX,WORD PTR CS:[SECTOR]
         XCHG    CL,CH
         CALL    PUTMEM
         MOV     EAX,EDI
-        ADD     EAX,48H
-        MOV     ECX,1
+        ADD     EAX,CMD_TBL.ACMD + ATAPI_READ_CMD.LEN_BE + 1
+        MOV     ECX,1	; one sector at a time
         CALL    PUTMEM
         MOV     EAX,EDI
-        ADD     EAX,8CH
-        MOV     ECX,800007FFH
+        ADD     EAX,CMD_TBL.PRDT + PRDT_ENTRY.DBC_I
+        MOV     ECX,DBC_INT OR (COOKED_SECTOR_SIZE - 1)
         CALL    PUTMEM
         CALL    DOIT
         AND     AL,AL
@@ -170,8 +387,8 @@ READLP: CMP     WORD PTR CS:[SECCNT],0
         JNZ     ERRORX
         MOV     CX,CS:[BUFFSEG]
         MOV     DS,CX
-        MOV     AL,DS:[2]
-        AND     AL,15
+        MOV     AL,DS:[ATAPI_REQSEN_DATA.SKEY_IL]
+        AND     AL,SKEY_FD
         PUSH    CS
         POP     DS
         LEA     BX,OFFSET ERRTAB
@@ -179,7 +396,7 @@ READLP: CMP     WORD PTR CS:[SECCNT],0
         JMP     ERRORX
 
 GOOD:   PUSH    DS
-        MOV     CX,200H
+        MOV     CX,COOKED_SECTOR_SIZE SHR 2
         LES     DI,CS:[XFERAD]
         MOV     AX,CS:[BUFFSEG]
         MOV     DS,AX
@@ -187,7 +404,7 @@ GOOD:   PUSH    DS
         CLD
         REP     MOVSD
         POP     DS
-        ADD     WORD PTR CS:[XFERAD+2],80H
+        ADD     WORD PTR CS:[XFERAD+2],COOKED_SECTOR_SIZE SHR 4
         INC     DWORD PTR CS:[SECTOR]
         DEC     WORD PTR CS:[SECCNT]
         JMP     READLP
@@ -206,100 +423,102 @@ SETUP:  XOR     AH,AH
         MOV     ESI,CS:[SI]
         MOV     EDI,CS:[DI]
         MOV     EAX,ESI
-        MOV     ECX,10025H
+	;ADD	EAX,CMD_HDR.CFL_AWP
+        MOV     ECX,(1 SHL PRDTLSH) OR ISATAPI OR (5 AND CFL_FLD)
         CALL    PUTMEM
         MOV     EAX,ESI
-        ADD     EAX,4
+        ADD     EAX,CMD_HDR.PRDBC
         XOR     ECX,ECX
         CALL    PUTMEM
         MOV     EAX,EDI
-        MOV     ECX,1A08027H
+	;ADD	EAX,CMD_TBL.CFIS + FIS_REG_H2D.FIS_TYPE
+        MOV     ECX,FIS_TYPE_REG_H2D OR (CMDBIT SHL 8) OR (ATA_PACKET_CMD SHL 16) OR (ATA_FEATURE_DMA SHL 24)
         CALL    PUTMEM
         MOV     EAX,EDI
-        ADD     EAX,4
-        MOV     ECX,0FFFF00H
+	ADD	EAX,CMD_TBL.CFIS + FIS_REG_H2D.LBAL_DV
+        MOV     ECX,0FFFF00H	; clear device reg, set LBA[23:0] to 0FFFF00H
         CALL    PUTMEM
         MOV     EAX,EDI
-        ADD     EAX,8
+	ADD	EAX,CMD_TBL.CFIS + FIS_REG_H2D.LBAH_FH
         XOR     ECX,ECX
         CALL    PUTMEM
         MOV     EAX,EDI
-        ADD     EAX,12
+	ADD	EAX,CMD_TBL.CFIS + FIS_REG_H2D.COUNT
         MOV     ECX,1
         CALL    PUTMEM
         MOV     ECX,CS:[PBUFF]
         MOV     EAX,EDI
-        ADD     EAX,80H
+        ADD     EAX,CMD_TBL.PRDT + PRDT_ENTRY.DBA
         CALL    PUTMEM
         MOV     EAX,EDI
-        ADD     EAX,84H
+        ADD     EAX,CMD_TBL.PRDT + PRDT_ENTRY.DBA + 4
         XOR     ECX,ECX
         CALL    PUTMEM
         MOV     EAX,EDI
-        ADD     EAX,88H
+        ADD     EAX,CMD_TBL.PRDT + PRDT_ENTRY.RSV0
         CALL    PUTMEM
         MOV     AX,BP
-        ADD     AX,14H
+        ADD     AX,HBA_PRT.IE
         XOR     ECX,ECX
         CALL    PUTHBA
         MOV     AX,BP
-        ADD     AX,10H
+        ADD     AX,HBA_PRT.IS
         MOV     ECX,-1
         CALL    PUTHBA
         MOV     AX,BP
-        ADD     AX,30H
+        ADD     AX,HBA_PRT.SERR
         CALL    PUTHBA
         MOV     AX,BP
-        ADD     AX,18H
+        ADD     AX,HBA_PRT.CMD
         CALL    GETHBA
         MOV     ECX,EAX
-        OR      CL,10H
+        OR      CL,HBA_PxCMD_FRE
         MOV     AX,BP
-        ADD     AX,18H
+        ADD     AX,HBA_PRT.CMD
         CALL    PUTHBA
-        OR      CL,1
+        OR      CL,HBA_PxCMD_ST
         MOV     AX,BP
-        ADD     AX,18H
+        ADD     AX,HBA_PRT.CMD
         CALL    PUTHBA
 WAITST: MOV     AX,BP
-        ADD     AX,18H
+        ADD     AX,HBA_PRT.CMD
         CALL    GETHBA
-        TEST    AX,8000H
+        TEST    AX,HBA_PxCMD_CR
         JZ      WAITST
         RET
 
 REQSEN: MOV     EAX,EDI
-        ADD     EAX,40H
-        MOV     ECX,3
+        ADD     EAX,CMD_TBL.ACMD + ATAPI_REQUEST_SENSE_CMD.OPCODE
+        MOV     ECX,ATAPI_REQUEST_SENSE
         CALL    PUTMEM
         MOV     EAX,EDI
-        ADD     EAX,44H
-        MOV     CL,8
+        ADD     EAX,CMD_TBL.ACMD + ATAPI_REQUEST_SENSE_CMD.ALLOCL
+        MOV     CL,SIZE ATAPI_REQSEN_DATA
         CALL    PUTMEM
         MOV     EAX,EDI
-        ADD     EAX,48H
+        ADD     EAX,CMD_TBL.ACMD + 8	; zero out padding bytes
         MOV     CL,0
         CALL    PUTMEM
 REQ8:   MOV     EAX,EDI
-        ADD     EAX,8CH
-        MOV     ECX,80000007H
+        ADD     EAX,CMD_TBL.PRDT + PRDT_ENTRY.DBC_I
+        MOV     ECX,DBC_INT OR ((SIZE ATAPI_REQSEN_DATA) - 1)
         CALL    PUTMEM
 DOIT:   MOV     AX,BP
-        ADD     AX,38H
+        ADD     AX,HBA_PRT.CI
         MOV     ECX,1
         CALL    PUTHBA
 WAITEN: MOV     AX,BP
-        ADD     AX,38H
+        ADD     AX,HBA_PRT.CI
         CALL    GETHBA
         AND     EAX,EAX
         JZ      FIN
         MOV     AX,BP
-        ADD     AX,10H
+        ADD     AX,HBA_PRT.IS
         CALL    GETHBA
-        TEST    EAX,40000000H
+        TEST    EAX,HBA_PxIS_TFES
         JNZ     FINERR
         MOV     AX,BP
-        ADD     AX,30H
+        ADD     AX,HBA_PRT.SERR
         CALL    GETHBA
         AND     EAX,EAX
         JZ      WAITEN
@@ -307,22 +526,22 @@ FINERR: CALL    STOP
         MOV     AL,12
         JMP     PROCER
 FIN:    MOV     AX,BP
-        ADD     AX,20H
+        ADD     AX,HBA_PRT.TFD
         CALL    GETHBA
-        TEST    AL,1
+        TEST    AL,TFD_ERR
         JNZ     FINERR
         CALL    STOP
         XOR     AX,AX
 PROCER: RET
 
 STOP:   MOV     AX,BP
-        ADD     AX,18H
+        ADD     AX,HBA_PRT.CMD
         CALL    GETHBA
         MOV     ECX,EAX
-        OR      CL,8
-        AND     CL,0EEH
+        OR      CL,HBA_PxCMD_CLO
+        AND     CL,NOT (HBA_PxCMD_ST OR HBA_PxCMD_FRE)
         MOV     AX,BP
-        ADD     AX,18H
+        ADD     AX,HBA_PRT.CMD
         CALL    PUTHBA
         RET
 
@@ -416,13 +635,19 @@ PUTMEM: PUSH    EDX                     ;EAX = ADDR  ECX = VALUE
         POP     EDX
         RET
 
+; vectors for requests < 80h
 VECTOR  DW      INIT,ERROR3,ERROR3,IOCTLI,ERROR3,ERROR3,ERROR3,ERROR3
         DW      ERROR3,ERROR3,ERROR3,ERROR3,ERROR3,EXIT,EXIT
+TOT_LOVEC EQU	$ - VECTOR
 
+; vectors for requests >= 80h
 VECT2   DW      READL,ERROR3,EXIT
+TOT_HIVEC EQU	$ - VECT2
 
+; vectors for IOCTL INPUT requests
 IVEC    DW      GETHDR,ERROR3,ERROR3,ERROR3,ERROR3,ERROR3,DEVST,SECSIZ
         DW      ERROR3,MEDIA
+TOT_IVEC EQU	$ - IVEC
 
 HDROFF  DW      0
 HDRSEG  DW      0
@@ -454,7 +679,7 @@ INIT:   MOV     WORD PTR DS:[BX+14],OFFSET INIT
         POP     DS
         LDS     SI,DS:[BX+12H]
 ARG:    LODSB
-        CMP     AL,32
+        CMP     AL,' '
         JC      BADARG
         CMP     AL,'/'
         JNZ     ARG
@@ -471,20 +696,20 @@ LARG:   LODSB
         MOV     DI,10
         MOV     CX,8
 ARG1:   LODSB
-        CMP     AL,33
+        CMP     AL,' ' + 1
         JC      DONE
-        CMP     AL,61H
+        CMP     AL,'a'
         JC      ARG2
-        CMP     AL,7BH
+        CMP     AL,'z' + 1
         JNC     ARG2
-        SUB     AL,20H
+        SUB     AL,' '
 ARG2:   STOSB
         LOOP    ARG1
 DONE:   LDS     BX,DWORD PTR CS:[HDROFF]
         LDS     SI,DS:[BX+12H]
         MOV     BP,1
 ARGC:   LODSB
-        CMP     AL,32
+        CMP     AL,' '
         JC      NOARG
         CMP     AL,'/'
         JNZ     ARGC
@@ -497,64 +722,65 @@ LARG2:  LODSB
         CMP     AL,':'
         JNZ     ARGC
         LODSB
-        CMP     AL,30H
+        CMP     AL,'0'
         JC      BADARG
-        CMP     AL,3AH
+        CMP     AL,'9' + 1
         JNC     BADARG
-        SUB     AL,2FH
+        SUB     AL,'0' - 1
         MOV     AH,0
         MOV     BP,AX
 NOARG:  PUSH    CS
         POP     DS
+	; Class code / subclass / ProgIF / RevID of first device on Bus 0
         MOV     EDX,80000008H
 FNDHBA: CALL    GETPCI
-        AND     EAX,0FFFFFF00H
-        CMP     EAX,1060100H
+        AND     EAX,0FFFFFF00H	; zero out RevID
+        CMP     EAX,1060100H	; SATA controller?
         JZ      GOTHBA
-NXTHBA: ADD     EDX,100H
-        CMP     EDX,81000008H
+NXTHBA: ADD     EDX,100H	; next device
+        CMP     EDX,81000008H	; last device?
         JC      FNDHBA
         JMP     NG
 GOTHBA: DEC     BP
         JNZ     NXTHBA
-        MOV     DL,34H
+        MOV     DL,34H		; capabilities pointer
         CALL    GETPCI
 GETCAP: AND     AL,AL
         JZ      NG
-        MOV     DL,AL
+        MOV     DL,AL		; check the caps themselves
         CALL    GETPCI
-        CMP     AL,12H
+        CMP     AL,SATACAP_ID
         JZ      GOTCAP
-        MOV     AL,AH
+        MOV     AL,AH		; next entry in linked list
         JMP     GETCAP
-GOTCAP: ADD     DL,4
+GOTCAP: ADD     DL,SATACAP.BARINFO
         CALL    GETPCI
-        CMP     AL,0FH
+        CMP     AL,BARHERE
         JNZ     IOPORT
         ADD     DL,4
         MOV     DS:[HBA],EDX
         JMP     ENDHBA
 IOPORT: MOV     CX,AX
-        SHR     CL,2
-        AND     CL,0FCH
-        AND     AL,0FH
+        SHR     CL,2		; shouldn't this be CX?
+        AND     CL,LOW (BAROFST SHR 2)
+        AND     AL,BARLOC
         SHL     AL,2
         MOV     DL,AL
         CALL    GETPCI
-        TEST    AL,1
+        TEST    AL,1		; make sure it's an I/O port, not a mem region!
         JZ      NG
-        AND     AL,0FEH
+        AND     AL,NOT 1
         ADD     AX,CX
         MOV     DS:[HBA],EAX
 ENDHBA:
-        MOV     AX,4
+        MOV     AX,HBA_MEM.GHC
         CALL    GETHBA
-        TEST    EAX,80000000H
+        TEST    EAX,GHC_AE
         JZ      INACT
-        MOV     AX,0CH
+        MOV     AX,HBA_MEM.PI
         CALL    GETHBA
         MOV     ECX,EAX
-        MOV     DX,100H
+        MOV     DX,HBA_MEM.PORTS
         XOR     SI,SI
         MOV     DI,OFFSET PORT
 FNDPRT: AND     ECX,ECX
@@ -562,17 +788,17 @@ FNDPRT: AND     ECX,ECX
         TEST    CL,1
         JNZ     YESPRT
 NOPORT: SHR     ECX,1
-        ADD     DX,80H
+        ADD     DX,SIZE HBA_PRT
         JMP     FNDPRT
 YESPRT: MOV     AX,DX
-        ADD     AX,24H
+        ADD     AX,HBA_PRT.SIG
         CALL    GETHBA
-        CMP     EAX,0EB140101H
+        CMP     EAX,SATA_SIG_ATAPI
         JNZ     NOPORT
         MOV     AX,DX
-        ADD     AX,28H
+        ADD     AX,HBA_PRT.SSTS
         CALL    GETHBA
-        AND     AL,0FH
+        AND     AL,DET
         CMP     AL,3
         JNZ     NOPORT
         MOV     DS:[DI],DX
@@ -589,6 +815,7 @@ ENDPRT: MOV     CX,SI
         MOV     DI,OFFSET ACL
 GETCL:  MOV     AX,DS:[SI]
         ADD     SI,2
+	;ADD	AX,CLB
         CALL    GETHBA
         MOV     DS:[DI],EAX
         ADD     DI,4
@@ -598,13 +825,13 @@ GETCL:  MOV     AX,DS:[SI]
         MOV     DI,OFFSET ACT
 GETCT:  MOV     AX,DS:[SI]
         ADD     SI,2
-        ADD     EAX,8
+        ADD     EAX,CMD_HDR.CTBA
         CALL    GETMEM
         MOV     DS:[DI],EAX
         ADD     DI,4
         LOOP    GETCT
         MOV     AL,DS:[COUNT]
-        ADD     AL,30H
+        ADD     AL,'0'
         MOV     DS:[MESS4],AL
         MOV     DX,OFFSET MESS4
         MOV     AH,9
