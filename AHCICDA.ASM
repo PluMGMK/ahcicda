@@ -28,9 +28,10 @@ FIS_TYPE_BIST		EQU 058H	; BIST activate FIS - bidirectional
 FIS_TYPE_PIO_SETUP	EQU 05FH	; PIO setup FIS - device to host
 FIS_TYPE_DEV_BITS	EQU 0A1H	; Set device bits FIS - device to host
 
-ATAPI_REQUEST_SENSE	EQU 03H		; request sense information
-ATAPI_READ		EQU 28H		; read "user data" of sectors
-ATAPI_GET_EVTSTAT_NOTIF	EQU 4AH		; get event status notification
+ATAPI_REQUEST_SENSE	EQU 003H	; request sense information
+ATAPI_READ		EQU 028H	; read "user data" of sectors
+ATAPI_GET_EVTSTAT_NOTIF	EQU 04AH	; get event status notification
+ATAPI_READ_CD		EQU 0BEH	; read CD-ROM sectors
 
 ATAPI_EVTSTAT_PMGMT	EQU 04H		; power management class events
 ATAPI_EVTSTAT_MEDSTAT	EQU 10H		; media status class events
@@ -150,6 +151,16 @@ ATAPI_READ_CMD		STRUC
 		DB 3 DUP (?); padding
 ATAPI_READ_CMD		ENDS
 
+ATAPI_READ_CD_CMD	STRUC
+	OPCODE	DB ATAPI_READ_CD
+	SECTYPE	DB ?
+	LBA_BE	DD ?	; BIG-ENDIAN logical block address
+	LEN_BE	DB 3 DUP (?); BIG-ENDIAN transfer length in sectors
+	FLAGS	DB ?
+	DATASEL	DB ?	; sub-channel data selection
+		DB ?
+ATAPI_READ_CD_CMD	ENDS
+
 ATAPI_REQUEST_SENSE_CMD	STRUC
 	OPCODE	DB ATAPI_REQUEST_SENSE
 	LUN	DB ?	; Logical Unit field
@@ -226,7 +237,7 @@ REQ_READL	STRUC
 	ADDRESS	DD ?
 	COUNT	DW ?
 	SECTOR	DD ?
-	RMODE	DB ?
+	RDMODE	DB ?
 	ILSIZE	DB ?
 	ILSKIP	DB ?
 REQ_READL	ENDS
@@ -296,6 +307,13 @@ IMMED	EQU	1
 ; for SKEY_IL:
 SKEY_FD	EQU	0FH	; lower four bits are sense key
 ILI	EQU	20H	; illegal length indicator
+; for ATAPI_READ_CD.FLAGS
+RD_SYNC	EQU	80H	; read synch field
+RD_HDR	EQU	40H	; read Mode 1 or Form 1 4-byte header
+RD_SHDR	EQU	20H	; read Mode 2 Form 1 or 2 Subheader
+RD_USER	EQU	10H	; read User Data (800h bytes for data, 930h for audio)
+RD_EDCC	EQU	08H	; read EDC/ECC field
+RD_ERRF	EQU	06H	; error flags bitfield
 
 ; for DEVSTAT:
 DOOROPN	EQU	001H
@@ -379,11 +397,17 @@ GETHDR: MOV     WORD PTR ES:[SI.IOCTL_GETHDR.HDROFF],OFFSET BASE
         MOV     ES:[SI.IOCTL_GETHDR.HDRSEG],CS
         JMP     EXIT
 
-DEVST:  MOV     DWORD PTR ES:[SI.IOCTL_DEVST.DEVSTAT],DOORLCK
+DEVST:  MOV     DWORD PTR ES:[SI.IOCTL_DEVST.DEVSTAT],DOORLCK OR RAWREAD
         JMP     EXIT
 
-SECSIZ: MOV     WORD PTR ES:[SI.IOCTL_SECSIZ.SECSIZE],COOKED_SECTOR_SIZE
-        JMP     EXIT
+SECSIZ: LEA     BX,OFFSET SECTAB
+	MOVZX	AX,ES:[SI.IOCTL_SECSIZ.RDMODE]
+	CMP	AL,1
+	JA	UNKCMD
+	XLAT
+	SHL	AX,4
+        MOV     WORD PTR ES:[SI.IOCTL_SECSIZ.SECSIZE],AX
+	JMP     EXIT
 
 MEDIA:
         PUSH    SI
@@ -428,14 +452,14 @@ MEDEND: PUSH    SI
         AND     AL,SKEY_FD
         JZ      EXIT
         MOV     BYTE PTR ES:[SI.IOCTL_MEDIA.MEDBYTE],0	; don't know if changed
-        CMP     AL,6				; UNIT ATTENTION
+        CMP     AL,6					; UNIT ATTENTION
         JZ      MEDEND
         JMP     EXIT
 
 READL:  CMP     DS:[BX.REQ_READL.AMODE],0
         JNZ     UNKCMD
-        CMP     DS:[BX.REQ_READL.RMODE],0
-        JNZ     UNKCMD
+        CMP     DS:[BX.REQ_READL.RDMODE],1
+        JA      UNKCMD
         MOV     EAX,DS:[BX.REQ_READL.ADDRESS]
         MOV     CS:[XFERAD],EAX
         MOV     AX,DS:[BX.REQ_READL.COUNT]
@@ -451,7 +475,9 @@ READLP: CMP     WORD PTR CS:[SECCNT],0
         SHR     ECX,16
         XCHG    CL,CH
         SHL     ECX,16
-        MOV     CX,ATAPI_READ
+	PUSH	SI
+        MOVZX   SI,DS:[BX.REQ_READL.RDMODE]
+	MOVZX	CX,CS:CMDTAB[SI]
         CALL    PUTMEM
         MOV     EAX,EDI
         ADD     EAX,CMD_TBL.ACMD + ATAPI_READ_CMD.LBA_BE + 2
@@ -461,11 +487,19 @@ READLP: CMP     WORD PTR CS:[SECCNT],0
         MOV     EAX,EDI
         ADD     EAX,CMD_TBL.ACMD + ATAPI_READ_CMD.LEN_BE + 1
         MOV     ECX,1	; one sector at a time
-        CALL    PUTMEM
+	TEST	SI,SI	; cooked read?
+	JZ	@F
+	; for raw read, include absolutely everything:
+	MOV	CH,RD_SYNC OR RD_HDR OR RD_SHDR OR RD_USER OR RD_EDCC
+@@:     CALL    PUTMEM
         MOV     EAX,EDI
         ADD     EAX,CMD_TBL.PRDT + PRDT_ENTRY.DBC_I
-        MOV     ECX,DBC_INT OR (COOKED_SECTOR_SIZE - 1)
+	MOVZX	ECX,CS:SECTAB[SI]
+	SHL	ECX,4	; paras to bytes
+	DEC	ECX
+        OR      ECX,DBC_INT
         CALL    PUTMEM
+	POP	SI
         CALL    DOIT
         AND     AL,AL
         JZ      GOOD
@@ -484,15 +518,18 @@ READLP: CMP     WORD PTR CS:[SECCNT],0
         JMP     ERRORX
 
 GOOD:   PUSH    DS
-        MOV     CX,COOKED_SECTOR_SIZE SHR 2
+        MOVZX   SI,DS:[BX.REQ_READL.RDMODE]
+	MOVZX	AX,CS:SECTAB[SI]
+        MOV     CX,AX
+	SHL	CX,2				; paras to DWORDs
         LES     DI,CS:[XFERAD]
+        ADD     WORD PTR CS:[XFERAD+2],AX	; ready for next sector
         MOV     AX,CS:[BUFFSEG]
         MOV     DS,AX
         XOR     SI,SI
         CLD
         REP     MOVSD
         POP     DS
-        ADD     WORD PTR CS:[XFERAD+2],COOKED_SECTOR_SIZE SHR 4
         INC     DWORD PTR CS:[SECTOR]
         DEC     WORD PTR CS:[SECCNT]
         JMP     READLP
@@ -757,6 +794,12 @@ ERRTAB  DB      ERR_GENERAL		; NO SENSE
 	DB	ERR_GENERAL
 	DB	ERR_GENERAL		; MISCOMPARE
 	DB	ERR_GENERAL		; reserved
+; table to convert read mode to sector size in paragraphs
+SECTAB	DB	COOKED_SECTOR_SIZE SHR 4
+	DB	RAW_SECTOR_SIZE SHR 4
+; and to corresponding ATAPI command
+CMDTAB	DB	ATAPI_READ
+	DB	ATAPI_READ_CD
 XFERAD  DD      0
 SECCNT  DW      0
 SECTOR  DD      0
@@ -778,7 +821,7 @@ INIT:   MOV     DS:[BX.REQ_INIT.ENDOFF],OFFSET INIT
 	; to the requested destination buffer - this means we never have to
 	; mess around with alignment, or (hopefully) with mismatched physical /
 	; virtual addresses. So no VDS support needed here!
-        ADD     AX,COOKED_SECTOR_SIZE SHR 4
+        ADD     AX,RAW_SECTOR_SIZE SHR 4
         MOV     DS:[BX.REQ_INIT.ENDSEG],AX
         PUSH    DS
         PUSH    CS
