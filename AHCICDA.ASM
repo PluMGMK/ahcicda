@@ -31,6 +31,7 @@ FIS_TYPE_DEV_BITS	EQU 0A1H	; Set device bits FIS - device to host
 ATAPI_REQUEST_SENSE	EQU 003H	; request sense information
 ATAPI_READ		EQU 028H	; read "user data" of sectors
 ATAPI_GET_EVTSTAT_NOTIF	EQU 04AH	; get event status notification
+ATAPI_MODE_SENSE	EQU 05AH
 ATAPI_READ_CD		EQU 0BEH	; read CD-ROM sectors
 
 ATAPI_EVTSTAT_PMGMT	EQU 04H		; power management class events
@@ -40,6 +41,9 @@ ATAPI_MEDSTAT_NOEVENT	EQU 0		; media status unchanged
 ATAPI_MEDSTAT_EJECTREQ	EQU 1		; user has pressed eject button
 ATAPI_MEDSTAT_NEWMEDIA	EQU 2		; new media received, ready to access
 ATAPI_MEDSTAT_REMOVAL	EQU 3		; media has been removed
+
+ATAPI_PGCODE_CAP_MECHST	EQU 2AH		; capabilities & mechanical status
+ATAPI_MEDTYPE_DOOROPEN	EQU 71H		; no media, the drive door is open!
 
 ; return code bitfields for DOS driver
 STATUS_ERROR		EQU 8000H
@@ -205,6 +209,46 @@ ATAPI_MEDSTAT_DATA	STRUC
 	SLOTN	DB ?	; last applicable slot
 ATAPI_MEDSTAT_DATA	ENDS
 
+ATAPI_MODE_SENSE_CMD	STRUC
+	OPCODE	DB ATAPI_MODE_SENSE
+		DB 0	; reserved
+	PGCODE	DB ?
+		DD 0	; reserved
+	ALLOCLH	DB ?	; BIG-ENDIAN allocation length - high byte
+	ALLOCLL	DB ?	; BIG-ENDIAN allocation length - low byte
+		DB 3 DUP (0)
+ATAPI_MODE_SENSE_CMD	ENDS
+
+ATAPI_MODE_HDR		STRUC
+	DATALEN	DW ?	; BIG-ENDIAN
+	MEDTYPE	DB ?	; medium type
+		DB 0	; reserved
+		DD 0	; reserved
+ATAPI_MODE_HDR		ENDS
+
+ATAPI_CAP_MECHSTAT_PAGE	STRUC
+	PGCODE	DB ATAPI_PGCODE_CAP_MECHST
+	PGLEN	DB SIZE ATAPI_CAP_MECHSTAT_PAGE
+	RDCAPS	DB ?	; types of media that can be read
+	WRCAPS	DB ?	; types of media that can be written (we don't care!)
+	PLCAPS	DB ?	; playback capabilities
+	DATARD	DB ?	; types of data that can be read
+	MECH	DB ?	; mechanism info (including locking)
+	MISC	DB ?	; separate channel control, changer info
+	MAXSPD	DW ?	; BIG-ENDIAN max transfer speed in KB/s
+	VOLLVLS	DW ?	; BIG-ENDIAN # volume levels supported
+	BUFSIZE	DW ?	; BIG-ENDIAN buffer size supported in KB
+	CURSPD	DW ?	; BIG-ENDIAN selected transfer speed in KB/s
+		DB ?	; reserved
+	DIGOUT	DB ?	; describe format of digital output
+		DW ?	; reserved
+ATAPI_CAP_MECHSTAT_PAGE	ENDS
+
+ATAPI_CAP_MECHSTAT_RET	STRUC
+	HDR	ATAPI_MODE_HDR <?>
+	PG	ATAPI_CAP_MECHSTAT_PAGE <?>
+ATAPI_CAP_MECHSTAT_RET	ENDS
+
 REQ_HDR		STRUC
 	LEN	DB ?
 	UNIT	DB ?
@@ -307,13 +351,19 @@ IMMED	EQU	1
 ; for SKEY_IL:
 SKEY_FD	EQU	0FH	; lower four bits are sense key
 ILI	EQU	20H	; illegal length indicator
-; for ATAPI_READ_CD.FLAGS
+; for ATAPI_READ_CD.FLAGS:
 RD_SYNC	EQU	80H	; read synch field
 RD_HDR	EQU	40H	; read Mode 1 or Form 1 4-byte header
 RD_SHDR	EQU	20H	; read Mode 2 Form 1 or 2 Subheader
 RD_USER	EQU	10H	; read User Data (800h bytes for data, 930h for audio)
 RD_EDCC	EQU	08H	; read EDC/ECC field
 RD_ERRF	EQU	06H	; error flags bitfield
+; for PLCAPS:
+PLAUDIO	EQU	01H	; can play CD Audio
+; for DATARD:
+CDDA	EQU	01H	; can read audio data using READ CD packet command
+; for MECH:
+LOCKST	EQU	02H	; current lock status
 
 ; for DEVSTAT:
 DOOROPN	EQU	001H
@@ -397,7 +447,43 @@ GETHDR: MOV     WORD PTR ES:[SI.IOCTL_GETHDR.HDROFF],OFFSET BASE
         MOV     ES:[SI.IOCTL_GETHDR.HDRSEG],CS
         JMP     EXIT
 
-DEVST:  MOV     DWORD PTR ES:[SI.IOCTL_DEVST.DEVSTAT],DOORLCK OR RAWREAD OR REDBOOK
+DEVST:  PUSH	SI
+        CALL    SETUP
+        MOV     EAX,EDI
+        ADD     EAX,CMD_TBL.ACMD + ATAPI_MODE_SENSE_CMD.OPCODE
+        MOV     ECX,ATAPI_MODE_SENSE OR (ATAPI_PGCODE_CAP_MECHST SHL (ATAPI_MODE_SENSE_CMD.PGCODE SHL 3))
+        CALL    PUTMEM
+        MOV     EAX,EDI
+        ADD     EAX,CMD_TBL.ACMD + ATAPI_MODE_SENSE_CMD.ALLOCLH - 3
+        XOR     ECX,ECX	; clear out all these bytes
+        CALL    PUTMEM
+        MOV     EAX,EDI
+        ADD     EAX,CMD_TBL.ACMD + ATAPI_MODE_SENSE_CMD.ALLOCLL
+        MOV     CL,SIZE ATAPI_CAP_MECHSTAT_RET
+        CALL    PUTMEM
+        CALL    REQECX
+        POP     SI
+        PUSH    DS
+        MOV     AX,CS:[BUFFSEG]
+        MOV     DS,AX
+	MOV	EAX,REDBOOK	; we always support RedBook addressing, in code
+	CMP	DS:[ATAPI_MODE_HDR.MEDTYPE],ATAPI_MEDTYPE_DOOROPEN
+	JNE	@F
+	; supposedly the MEDTYPE field is "reserved obsolete" in newer versions
+	; of the spec, in which case we will never report "DOOROPN" - which the
+	; old version never did anyway, so that's fine!
+	OR	AL,DOOROPN
+@@:	TEST	DS:[ATAPI_CAP_MECHSTAT_RET.PG.MECH],LOCKST
+	JNZ	@F
+	OR	AL,DOORLCK	; UNlocked
+@@:	TEST	DS:[ATAPI_CAP_MECHSTAT_RET.PG.DATARD],CDDA
+	JZ	@F
+	OR	AL,RAWREAD
+@@:	TEST	DS:[ATAPI_CAP_MECHSTAT_RET.PG.PLCAPS],PLAUDIO
+	JZ	@F
+	OR	AL,AUDIO
+@@:     POP     DS
+	MOV     ES:[SI.IOCTL_DEVST.DEVSTAT],EAX
         JMP     EXIT
 
 SECSIZ: LEA     BX,OFFSET SECTAB
@@ -424,7 +510,7 @@ MEDIA:
         ADD     EAX,CMD_TBL.ACMD + ATAPI_EVTSTAT_NOTIF_CMD.LLENL
         MOV     ECX,SIZE ATAPI_EVTSTAT_HDR
         CALL    PUTMEM
-        CALL    REQ8
+        CALL    REQECX
         POP     SI
         AND     AL,AL
         JNZ     MEDCHG
@@ -494,15 +580,10 @@ READLP: CMP     WORD PTR CS:[SECCNT],0
 	; for raw read, include absolutely everything:
 	MOV	CH,RD_SYNC OR RD_HDR OR RD_SHDR OR RD_USER OR RD_EDCC
 @@:     CALL    PUTMEM
-        MOV     EAX,EDI
-        ADD     EAX,CMD_TBL.PRDT + PRDT_ENTRY.DBC_I
 	MOVZX	ECX,CS:SECTAB[SI]
 	SHL	ECX,4	; paras to bytes
-	DEC	ECX
-        OR      ECX,DBC_INT
-        CALL    PUTMEM
 	POP	SI
-        CALL    DOIT
+        CALL    REQECX
         AND     AL,AL
         JZ      GOOD
         CALL    SETUP
@@ -626,9 +707,11 @@ REQSEN: MOV     EAX,EDI
         ADD     EAX,CMD_TBL.ACMD + 8	; zero out padding bytes
         MOV     CL,0
         CALL    PUTMEM
-REQ8:   MOV     EAX,EDI
+	MOV	ECX,SIZE ATAPI_REQSEN_DATA
+REQECX: MOV     EAX,EDI			; here ECX = number of bytes needed
         ADD     EAX,CMD_TBL.PRDT + PRDT_ENTRY.DBC_I
-        MOV     ECX,DBC_INT OR ((SIZE ATAPI_REQSEN_DATA) - 1)
+	DEC	ECX			; # bytes - 1
+        OR      ECX,DBC_INT		; set interrupt flag
         CALL    PUTMEM
 DOIT:   MOV     AX,BP
         ADD     AX,HBA_PRT.CI
