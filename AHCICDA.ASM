@@ -578,8 +578,7 @@ DEVST:  PUSH	SI
         CALL    REQECX
         POP     SI
         PUSH    DS
-        MOV     AX,CS:[BUFFSEG]
-        MOV     DS,AX
+        MOV     DS,CS:[BUFFSEG]
 	MOV	EAX,REDBOOK	; we always support RedBook addressing, in code
 	CMP	DS:[ATAPI_MODE_HDR.MEDTYPE],ATAPI_MEDTYPE_DOOROPEN
 	JNE	@F
@@ -629,8 +628,7 @@ MEDIA:
         AND     AL,AL
         JNZ     MEDCHG
         PUSH    DS
-        MOV     AX,CS:[BUFFSEG]
-        MOV     DS,AX
+        MOV     DS,CS:[BUFFSEG]
         MOV     AX,WORD PTR DS:[ATAPI_EVTSTAT_HDR.DATA + ATAPI_MEDSTAT_DATA.STATUS]
         POP     DS
         AND     AL,AL
@@ -645,8 +643,7 @@ MEDEND: PUSH    SI
         CALL    REQSEN
         POP     SI
         PUSH    DS
-        MOV     AX,CS:[BUFFSEG]
-        MOV     DS,AX
+        MOV     DS,CS:[BUFFSEG]
         MOV     AL,DS:[ATAPI_REQSEN_DATA.SKEY_IL]
         POP     DS
         AND     AL,SKEY_FD
@@ -767,8 +764,7 @@ BAD:    CALL    SETUP
         CALL    REQSEN
         AND     AL,AL	; will be either zero (i.e. success) or ERROR_GENERAL
         JNZ     ERRORX
-        MOV     CX,CS:[BUFFSEG]
-        MOV     DS,CX
+        MOV     DS,CS:[BUFFSEG]
         MOV     AL,DS:[ATAPI_REQSEN_DATA.SKEY_IL]
         AND     AL,SKEY_FD
         PUSH    CS
@@ -784,8 +780,7 @@ GOOD:   PUSH    DS
 	SHL	CX,2				; paras to DWORDs
         LES     DI,CS:[XFERAD]
         ADD     WORD PTR CS:[XFERAD+2],AX	; ready for next sector
-        MOV     AX,CS:[BUFFSEG]
-        MOV     DS,AX
+        MOV     DS,CS:[BUFFSEG]
         XOR     SI,SI
         CLD
         REP     MOVSD
@@ -1129,12 +1124,12 @@ LARG:   LODSB
         MOV     DI,10
         MOV     CX,8
 ARG1:   LODSB
-        CMP     AL,' ' + 1
-        JC      DONE
+        CMP     AL,' '
+        JNA     DONE
         CMP     AL,'a'
         JC      ARG2
-        CMP     AL,'z' + 1
-        JNC     ARG2
+        CMP     AL,'z'
+        JA      ARG2
         SUB     AL,' '
 ARG2:   STOSB
         LOOP    ARG1
@@ -1157,8 +1152,8 @@ LARG2:  LODSB
         LODSB
         CMP     AL,'0'
         JC      BADARG
-        CMP     AL,'9' + 1
-        JNC     BADARG
+        CMP     AL,'9'
+        JA      BADARG
         SUB     AL,'0' - 1
         MOV     AH,0
         MOV     BP,AX
