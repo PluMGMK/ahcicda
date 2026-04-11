@@ -223,6 +223,25 @@ SUBCHAN_CURPOS_DATA	STRUC
 	RPOS	DD ?	; BIG-ENDIAN track-relative head position
 SUBCHAN_CURPOS_DATA	ENDS
 
+SUBCHAN_CATNO_DATA	STRUC
+	HDR	ATAPI_SUBCHAN_HDR <?>
+	FORMAT	DB SUBCHAN_FORMAT_CATNO
+		DB 3 DUP (0)
+	MCVAL	DB ?	; non-zero to indicate data is valid
+	UPC	DB 13 DUP (?)
+		DB 0
+	AFRAME	DB ?
+SUBCHAN_CATNO_DATA	ENDS
+
+SUBCHAN_ISRC_DATA	STRUC
+	HDR	ATAPI_SUBCHAN_HDR <?>
+	FORMAT	DB SUBCHAN_FORMAT_ISRC
+	CTLADR	DB ?
+		DW 0	; reserved
+	TCVAL	DB ?	; non-zero to indicate data is valid
+	ISRC	DB 15 DUP (?)
+SUBCHAN_ISRC_DATA	ENDS
+
 ATAPI_READ_TOC_CMD	STRUC
 	OPCODE	DB ATAPI_READ_TOC
 	MSF	DB ?	; 0 = HSG, 2 = RedBook
@@ -436,10 +455,35 @@ IOCTL_ATINFO	STRUC	; audio track info
 	CTLADR	DB ?
 IOCTL_ATINFO	ENDS
 
+IOCTL_QINFO	STRUC
+	CMDCODE	DB 12
+	CTLADR	DB ?
+	TNO	DB ?	; current track number
+	POINT	DB ?	; point or index number
+	MIN	DB ?	; minutes since start of track
+	SEC	DB ?	; seconds since start of track
+	FRAME	DB ?	; frames since start of track
+		DB 0
+	AMIN	DB ?	; minutes since start of disc
+	ASEC	DB ?	; seconds since start of disc
+	AFRAME	DB ?	; frames since start of disc
+IOCTL_QINFO	ENDS
+
 IOCTL_LOCKDR	STRUC
 	CMDCODE	DB 1
 	DOLOCK	DB ?	; 1 = lock, 0 = unlock, anything else = error
 IOCTL_LOCKDR	ENDS
+
+; internal structure to keep track of stuff that MSCDEX wants us to, but ATAPI
+; doesn't provide for...
+CACHED_AUDSTAT	STRUC
+	; sector number for last play, or next resume:
+	PLAYSEC	DB 3 DUP (?)
+		DB 0	; maximum sector is 6DDD0H, so upper byte is zero
+	; sector number at which play is expected to stop:
+	STOPSEC	DB 3 DUP (?)
+	AUDSTAT	DB ?	; audio status byte reported by drive
+CACHED_AUDSTAT	ENDS
 
 ; bitfields
 ; for BARINFO:
@@ -563,7 +607,13 @@ ERRORX: MOV     AH,HIGH (STATUS_ERROR OR STATUS_DONE)
 EXIT:   MOV     AX,STATUS_DONE
         CLC
 EXIT1:  LDS     BX,DWORD PTR CS:[HDROFF]
-        MOV     DS:[BX.REQ_HDR.STATUS],AX
+	; if audio is playing, set busy bit too
+	MOVZX	SI,DS:[BX.REQ_HDR.UNIT]
+	SHL	SI,3
+	CMP	CS:CACHED_AUDSTAT[SI].AUDSTAT,AUDSTAT_PLAYING
+	JNE	@F
+	OR	AH,HIGH STATUS_BUSY
+@@:     MOV     DS:[BX.REQ_HDR.STATUS],AX
         MOV     CS:[EXVAL],AX
 	POP	FS
 	POP     ES
@@ -594,32 +644,14 @@ GETHDR: MOV     WORD PTR ES:[SI.IOCTL_GETHDR.HDROFF],OFFSET BASE
 LOCHEAD:MOVZX	AX,ES:[SI.IOCTL_LOCHEAD.AMODE]
 	CMP	AL,1
 	JA	UNKCMD
-	PUSH	SI
-	PUSH	AX
-        CALL    SETUP
-        LEA	EAX,[EDI.CMD_TBL.ACMD + ATAPI_READ_SUBCHAN_CMD.OPCODE]
-	POP	CX
-	; convert a "1" to an "MSF", in the correct field
-	SHL	CX,ATAPI_SUBCHAN_MSF_BIT + (ATAPI_READ_SUBCHAN_CMD.MSF SHL 3)
-        OR      ECX,ATAPI_READ_SUBCHAN OR (ATAPI_SUBCHAN_SUBQ SHL (ATAPI_READ_SUBCHAN_CMD.SUBQ SHL 3)) OR (SUBCHAN_FORMAT_CURPOS SHL (ATAPI_READ_SUBCHAN_CMD.FORMAT SHL 3))
-        CALL    PUTMEM
-        LEA	EAX,[EDI.CMD_TBL.ACMD + ATAPI_READ_SUBCHAN_CMD.ALLOCLH - 3]
-        XOR     ECX,ECX	; clear out all these bytes
-        CALL    PUTMEM
-        LEA	EAX,[EDI.CMD_TBL.ACMD + ATAPI_READ_SUBCHAN_CMD.ALLOCLL]
-        MOV     CL,SIZE SUBCHAN_CURPOS_DATA
-        CALL    PUTMEM
-        CALL    REQECX
-	POP	SI
+	MOV	AH,SUBCHAN_FORMAT_CURPOS
+	CALL	RDSUBCH
+        AND     AL,AL
+        JNZ     BAD
 	MOV	EAX,FS:[SUBCHAN_CURPOS_DATA.APOS]
 	BSWAP	EAX
 	MOV     ES:[SI.IOCTL_LOCHEAD.HEADLOC],EAX
-	CMP	FS:[SUBCHAN_CURPOS_DATA.HDR.AUDSTAT],AUDSTAT_PLAYING
-        JNE     EXIT
-	; if audio is playing, set busy bit too
-	MOV	AX,STATUS_BUSY OR STATUS_DONE
-	CLC
-	JMP	EXIT1
+	JMP	EXIT
 
 DEVST:  PUSH	SI
         CALL    SETUP
@@ -744,6 +776,42 @@ ATINFO:	PUSH	SI
 	BSWAP	EAX
 	MOV	ES:[SI.IOCTL_ATINFO.ADDRESS],EAX
 	JMP	EXIT
+
+QINFO:	MOV	AX,1 OR (SUBCHAN_FORMAT_CURPOS SHL 8)	; always MSF
+	CALL	RDSUBCH
+        AND     AL,AL
+        JNZ     BAD
+	; A little knowledge is a dangerous thing...
+	; ATAPI CD-ROM drives do some conversion of the Q-Channel info before
+	; sending it to the host, which is generally helpful.
+	; They swap the control and ADR nibbles and convert all the BCD numbers.
+	; The MSCDEX spec requires the MSF frames to be converted from BCD, so
+	; in this case the hardware has already done that for us, we're good.
+	; *BUT* the MSCDEX spec requires that Control/ADR, Track Number and
+	; Index number be "passed through as they appear on the disc".
+	; So for those, we need to *undo* the hardware's helpful conversion :(
+	MOV	EAX,DWORD PTR FS:[SUBCHAN_CURPOS_DATA.CTLADR]
+	ROR	AL,4		; SWAP CTL/ADR
+	MOV	ES:[SI].IOCTL_QINFO.CTLADR,AL
+	SHR	EAX,8		; AL = TRACK, AH = INDEX
+	MOV	CL,AH		; SAVE INDEX
+	AAM
+	SHL	AH,4
+	OR	AL,AH
+	XCHG	AL,CL		; GET BACK THE INDEX
+	AAM
+	SHL	AH,4
+	OR	AH,AL
+	MOV	AL,CL		; GET BACK THE TRACK
+	MOV	WORD PTR ES:[SI].IOCTL_QINFO.TNO,AX
+	MOV	EAX,FS:[SUBCHAN_CURPOS_DATA.APOS]
+	MOV     ES:[SI.IOCTL_QINFO.AFRAME],AH
+	BSWAP	EAX
+	MOV     WORD PTR ES:[SI.IOCTL_QINFO.AMIN],AX
+	MOV	EAX,FS:[SUBCHAN_CURPOS_DATA.RPOS]
+	BSWAP	EAX
+	MOV     DWORD PTR ES:[SI.IOCTL_QINFO.MIN],EAX
+        JMP     EXIT
 
 LDEJECT:; at this point, AX is zero for eject, or 0Ah (i.e. non-zero) for load
 	PUSH	AX
@@ -986,6 +1054,46 @@ RDTOC:	; read an entry from the CD Table of Contents, in MSF format
         CALL    PUTMEM
 	JMP	REQECX
 
+RDSUBCH:; read the current subchannel information from the drive
+	; AL = head position format, 0 = LBA, 1 = MSF
+	; AH = desired subchannel information format, or 0 for just header
+	PUSH	SI
+	MOVZX	SI,AH
+	MOV	DL,CS:SUBCTAB[SI]
+	PUSH	AX
+        CALL    SETUP
+	POP	AX
+	; convert a "1" to an "MSF", in the correct field
+	MOVZX	ECX,AL
+	SHL	CX,ATAPI_SUBCHAN_MSF_BIT + (ATAPI_READ_SUBCHAN_CMD.MSF SHL 3)
+	MOV	CL,ATAPI_READ_SUBCHAN
+	TEST	AH,AH
+	JZ	@F
+	; set it up so AH is ATAPI_READ_SUBCHAN_CMD.FORMAT,
+	; and AL is ATAPI_READ_SUBCHAN_CMD.SUBQ - then SHL 16
+        MOV     AL,ATAPI_SUBCHAN_SUBQ
+	SHL	EAX,(ATAPI_READ_SUBCHAN_CMD.SUBQ SHL 3)
+	OR	ECX,EAX
+@@:     LEA	EAX,[EDI.CMD_TBL.ACMD + ATAPI_READ_SUBCHAN_CMD.OPCODE]
+        CALL    PUTMEM
+        LEA	EAX,[EDI.CMD_TBL.ACMD + ATAPI_READ_SUBCHAN_CMD.ALLOCLH - 3]
+        XOR     ECX,ECX	; clear out all these bytes
+        CALL    PUTMEM
+        LEA	EAX,[EDI.CMD_TBL.ACMD + ATAPI_READ_SUBCHAN_CMD.ALLOCLL]
+        MOV     CL,DL
+        CALL    PUTMEM
+        CALL    REQECX
+	TEST	AL,AL
+	JNZ	@F
+	; now store the audio status
+	MOVZX	SI,DS:[BX.REQ_HDR.UNIT]
+	SHL	SI,3
+	MOV	AL,FS:[SUBCHAN_CURPOS_DATA.HDR.AUDSTAT]
+	MOV	CS:CACHED_AUDSTAT[SI].AUDSTAT,AL
+	XOR	AL,AL	; report success
+@@:	POP	SI
+        RET
+
 STOP:   LEA	AX,[BP.HBA_PRT.CMD]
         CALL    GETHBA
         MOV     ECX,EAX
@@ -1111,7 +1219,7 @@ TOT_HIVEC EQU	$ - VECT2
 
 ; vectors for IOCTL INPUT requests
 IVEC    DW      GETHDR,LOCHEAD,UNKCMD,UNKCMD,UNKCMD,UNKCMD,DEVST,SECSIZ
-        DW      VOLSIZ,MEDIA,ADINFO,ATINFO
+        DW      VOLSIZ,MEDIA,ADINFO,ATINFO,QINFO
 TOT_IVEC EQU	$ - IVEC
 ; vectors for IOCTL OUTPUT requests
 OVEC    DW      LDEJECT,LOCKDR,DORESET,UNKCMD,UNKCMD,LDEJECT
@@ -1143,14 +1251,22 @@ SECTAB	DB	COOKED_SECTOR_SIZE SHR 4
 ; and to corresponding ATAPI command
 CMDTAB	DB	ATAPI_READ
 	DB	ATAPI_READ_CD
+; table to convert subchan data format to expected size
+SUBCTAB	DB	SIZE ATAPI_SUBCHAN_HDR	; no subchan data, just the header
+	DB	SIZE SUBCHAN_CURPOS_DATA
+	DB	SIZE SUBCHAN_CATNO_DATA
+	DB	SIZE SUBCHAN_ISRC_DATA
 XFERAD  DD      0
 SECCNT  DW      0
 SECTOR  DD      0
 
 HBA     DD      0
-PORT    DW      0,0,0,0,0,0
-ACL     DD      0,0,0,0,0,0
-ACT     DD      0,0,0,0,0,0
+PORT    DW      6 DUP (0)
+ACL     DD      6 DUP (0)
+ACT     DD      6 DUP (0)
+ASTAT	LABEL	CACHED_AUDSTAT
+	DQ	6 DUP (0)
+.ERRNZ	(SIZE ASTAT) - 8
 PBUFF   DD      0
 BUFFSEG DW      0
 
