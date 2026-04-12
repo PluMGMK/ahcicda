@@ -576,7 +576,6 @@ ENTRY:  CLD
 	PUSH    DS
 	PUSH    ES
 	PUSH	FS	; if we have PUSHAD, we also have FS
-	MOV	FS,CS:[BUFFSEG]
 	LDS     BX,DWORD PTR CS:[HDROFF]
 	MOV     AL,DS:[BX.REQ_HDR.CMDCODE]
         AND     AL,AL
@@ -647,7 +646,7 @@ LOCHEAD:MOVZX	AX,ES:[SI.IOCTL_LOCHEAD.AMODE]
 	CALL	RDSUBCH
         AND     AL,AL
         JNZ     BAD
-	MOV	EAX,FS:[SUBCHAN_CURPOS_DATA.APOS]
+	MOV	EAX,CS:[CURPBUF.APOS]
 	BSWAP	EAX
 	MOV     ES:[SI.IOCTL_LOCHEAD.HEADLOC],EAX
 	JMP	EXIT
@@ -666,19 +665,19 @@ DEVST:  PUSH	SI
         CALL    REQECX
         POP     SI
 	MOV	EAX,REDBOOK	; we always support RedBook addressing, in code
-	CMP	FS:[ATAPI_MODE_HDR.MEDTYPE],ATAPI_MEDTYPE_DOOROPEN
+	CMP	CS:[MECHBUF.HDR.MEDTYPE],ATAPI_MEDTYPE_DOOROPEN
 	JNE	@F
 	; supposedly the MEDTYPE field is "reserved obsolete" in newer versions
 	; of the spec, in which case we will never report "DOOROPN" - which the
 	; old version never did anyway, so that's fine!
 	OR	AL,DOOROPN
-@@:	TEST	FS:[ATAPI_CAP_MECHSTAT_RET.PG.MECH],LOCKST
+@@:	TEST	CS:[MECHBUF.PG.MECH],LOCKST
 	JNZ	@F
 	OR	AL,DOORLCK	; UNlocked
-@@:	TEST	FS:[ATAPI_CAP_MECHSTAT_RET.PG.DATARD],CDDA
+@@:	TEST	CS:[MECHBUF.PG.DATARD],CDDA
 	JZ	@F
 	OR	AL,RAWREAD
-@@:	TEST	FS:[ATAPI_CAP_MECHSTAT_RET.PG.PLCAPS],PLAUDIO
+@@:	TEST	CS:[MECHBUF.PG.PLCAPS],PLAUDIO
 	JZ	@F
 	OR	AL,AUDIO
 @@:     MOV     ES:[SI.IOCTL_DEVST.DEVSTAT],EAX
@@ -708,7 +707,7 @@ VOLSIZ: PUSH	SI
 	POP	SI
         AND     AL,AL
         JNZ     BAD
-	MOV	EAX,FS:[ATAPI_CAPACITY_DATA.NUMSEC]
+	MOV	EAX,CS:[CAPBUF.NUMSEC]
 	BSWAP	EAX
 	MOV	ES:[SI.IOCTL_VOLSIZ.VOLSIZE],EAX
 	JMP	EXIT
@@ -729,7 +728,7 @@ MEDIA:
         POP     SI
         AND     AL,AL
         JNZ     MEDCHG
-        MOV     AX,WORD PTR FS:[ATAPI_MEDSTAT_DATA.STATUS]
+        MOV     AX,WORD PTR CS:[STATBUF.STATUS]
         AND     AL,AL
         JNZ     MEDCHG
         TEST    AH,2
@@ -740,7 +739,7 @@ MEDCHG: MOV     BYTE PTR ES:[SI.IOCTL_MEDIA.MEDBYTE],0	; don't know if changed
 MEDEND: PUSH    SI
         CALL    REQSEN
         POP     SI
-        MOV     AL,FS:[ATAPI_REQSEN_DATA.SKEY_IL]
+        MOV     AL,CS:[SENSBUF.SKEY_IL]
         AND     AL,SKEY_FD
         JZ      EXIT
         MOV     BYTE PTR ES:[SI.IOCTL_MEDIA.MEDBYTE],0	; don't know if changed
@@ -755,9 +754,9 @@ ADINFO:	PUSH	SI
         AND     AL,AL
         JNZ     BAD
 	; LTNO & HTNO form a single word together, byte order is correct
-	MOV	AX,WORD PTR FS:[ATAPI_TOC_DATA.HDR.LTNO]
+	MOV	AX,WORD PTR CS:[TOCBUF.HDR.LTNO]
 	MOV	WORD PTR ES:[SI.IOCTL_ADINFO.LTNO],AX
-	MOV	EAX,FS:[ATAPI_TOC_DATA.TRACKS.ADDRESS]
+	MOV	EAX,CS:[TOCBUF.TRACKS.ADDRESS]
 	BSWAP	EAX
 	MOV	ES:[SI.IOCTL_ADINFO.LEADOUT],EAX
 	JMP	EXIT
@@ -768,10 +767,10 @@ ATINFO:	PUSH	SI
 	POP	SI
         AND     AL,AL
         JNZ     BAD
-	MOV	AL,FS:[ATAPI_TOC_DATA.TRACKS.CTLADR]
+	MOV	AL,CS:[TOCBUF.TRACKS.CTLADR]
 	ROR	AL,4	; Swap Control/ADR!
 	MOV	ES:[SI.IOCTL_ATINFO.CTLADR],AL
-	MOV	EAX,FS:[ATAPI_TOC_DATA.TRACKS.ADDRESS]
+	MOV	EAX,CS:[TOCBUF.TRACKS.ADDRESS]
 	BSWAP	EAX
 	MOV	ES:[SI.IOCTL_ATINFO.ADDRESS],EAX
 	JMP	EXIT
@@ -789,7 +788,7 @@ QINFO:	MOV	AX,1 OR (SUBCHAN_FORMAT_CURPOS SHL 8)	; always MSF
 	; *BUT* the MSCDEX spec requires that Control/ADR, Track Number and
 	; Index number be "passed through as they appear on the disc".
 	; So for those, we need to *undo* the hardware's helpful conversion :(
-	MOV	EAX,DWORD PTR FS:[SUBCHAN_CURPOS_DATA.CTLADR]
+	MOV	EAX,DWORD PTR CS:[CURPBUF.CTLADR]
 	ROR	AL,4		; SWAP CTL/ADR
 	MOV	ES:[SI].IOCTL_QINFO.CTLADR,AL
 	SHR	EAX,8		; AL = TRACK, AH = INDEX
@@ -803,11 +802,11 @@ QINFO:	MOV	AX,1 OR (SUBCHAN_FORMAT_CURPOS SHL 8)	; always MSF
 	OR	AH,AL
 	MOV	AL,CL		; GET BACK THE TRACK
 	MOV	WORD PTR ES:[SI].IOCTL_QINFO.TNO,AX
-	MOV	EAX,FS:[SUBCHAN_CURPOS_DATA.APOS]
+	MOV	EAX,CS:[CURPBUF.APOS]
 	MOV     ES:[SI.IOCTL_QINFO.AFRAME],AH
 	BSWAP	EAX
 	MOV     WORD PTR ES:[SI.IOCTL_QINFO.AMIN],AX
-	MOV	EAX,FS:[SUBCHAN_CURPOS_DATA.RPOS]
+	MOV	EAX,CS:[CURPBUF.RPOS]
 	BSWAP	EAX
 	MOV     DWORD PTR ES:[SI.IOCTL_QINFO.MIN],EAX
         JMP     EXIT
@@ -911,7 +910,7 @@ READLP: CMP     WORD PTR CS:[SECCNT],0
 BAD:    CALL    REQSEN
         AND     AL,AL	; will be either zero (i.e. success) or ERROR_GENERAL
         JNZ     ERRORX
-        MOV     AL,FS:[ATAPI_REQSEN_DATA.SKEY_IL]
+        MOV     AL,CS:[SENSBUF.SKEY_IL]
         AND     AL,SKEY_FD
         PUSH    CS
         POP     DS
@@ -925,9 +924,9 @@ GOOD:   MOVZX   SI,DS:[BX.REQ_READL.RDMODE]
 	SHL	CX,2				; paras to DWORDs
         LES     DI,CS:[XFERAD]
         ADD     WORD PTR CS:[XFERAD+2],AX	; ready for next sector
-        XOR     SI,SI
+        LEA     SI,SECBUF
         CLD
-        REP     MOVS DWORD PTR ES:[DI],FS:[SI]
+        REP     MOVS DWORD PTR ES:[DI],CS:[SI]
         INC     DWORD PTR CS:[SECTOR]
         DEC     WORD PTR CS:[SECCNT]
         JMP     READLP
@@ -1087,7 +1086,7 @@ RDSUBCH:; read the current subchannel information from the drive
 	; now store the audio status
 	MOVZX	SI,DS:[BX.REQ_HDR.UNIT]
 	SHL	SI,3
-	MOV	AL,FS:[SUBCHAN_CURPOS_DATA.HDR.AUDSTAT]
+	MOV	AL,CS:[CURPBUF.HDR.AUDSTAT]
 	MOV	CS:CACHED_AUDSTAT[SI].AUDSTAT,AL
 	XOR	AL,AL	; report success
 @@:	POP	SI
@@ -1266,9 +1265,23 @@ ASTAT	LABEL	CACHED_AUDSTAT
 	DQ	6 DUP (0)
 .ERRNZ	(SIZE ASTAT) - 8
 PBUFF   DD      0
-BUFFSEG DW      0
 
         ALIGN   16
+
+; We will put the buffer here, since it's safe to overwrite the INIT code once
+; it has run. We can use labels to alias all the different kinds of data we
+; will be getting in this buffer!
+SECBUF	LABEL	BYTE			; data read from a CD sector itself
+CURPBUF	LABEL	SUBCHAN_CURPOS_DATA
+MECHBUF	LABEL	ATAPI_CAP_MECHSTAT_RET
+CAPBUF	LABEL	ATAPI_CAPACITY_DATA
+STATBUF	LABEL	ATAPI_MEDSTAT_DATA
+SENSBUF	LABEL	ATAPI_REQSEN_DATA
+TOCBUF	LABEL	ATAPI_TOC_DATA
+
+; the sector buffer needs to fit within the code segment since we're no longer
+; using a segment alias to point directly at it...
+.ERRNZ	(SECBUF - BASE + RAW_SECTOR_SIZE) GE 10000H
 
 INIT:   MOV     DS:[BX.REQ_INIT.ENDOFF],OFFSET INIT
         MOV     AX,CS
@@ -1452,11 +1465,9 @@ GETCT:  MOV     AX,DS:[SI]
 	; code, having reserved a sector's worth of memory at the beginning.
         MOV     AX,CS
         SHL     EAX,4
-        MOV     DX,OFFSET INIT
+        LEA     DX,SECBUF
         ADD     EAX,EDX
         MOV     DS:[PBUFF],EAX
-        SHR     EAX,4
-        MOV     DS:[BUFFSEG],AX
         JMP     EXIT
 
 INACT:  MOV     DX,OFFSET MESS5
