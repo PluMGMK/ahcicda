@@ -614,12 +614,12 @@ EXIT1:  LDS     BX,DWORD PTR CS:[HDROFF]
 	JNE	@F
 	OR	AH,HIGH STATUS_BUSY
 @@:     MOV     DS:[BX.REQ_HDR.STATUS],AX
-        MOV     CS:[EXVAL],AX
 	POP	FS
 	POP     ES
 	POP     DS
+	MOV	BP,SP
+	MOV	[BP+7*4],AX	; replace "PUSHAD" AX with current one
         POPAD
-        MOV     AX,CS:[EXVAL]
         RETF
 
 IOCTLO: MOV	AH,(TOT_OVEC SHR 1)
@@ -1227,7 +1227,6 @@ TOT_OVEC EQU	$ - OVEC
 
 HDROFF  DW      0
 HDRSEG  DW      0
-EXVAL   DW      0
 ; table to translate sense key codes to DOS errors:
 ERRTAB  DB      ERR_GENERAL		; NO SENSE
 	DB	ERR_GENERAL		; RECOVERED ERROR
