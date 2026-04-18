@@ -52,6 +52,7 @@ SUBCHAN_FORMAT_CURPOS	EQU 01H
 SUBCHAN_FORMAT_CATNO	EQU 02H
 SUBCHAN_FORMAT_ISRC	EQU 03H
 
+AUDSTAT			EQU 10H		; bit set if ASCQ field contains AUDSTAT
 AUDSTAT_PLAYING		EQU 11H
 AUDSTAT_PAUSED		EQU 12H
 AUDSTAT_FINISHED	EQU 13H
@@ -302,6 +303,13 @@ ATAPI_REQSEN_DATA	STRUC
 	SKEY_IL	DB ?	; sense key / illegal length indicator bit
 	INFO	DD ?
 	ADDSLEN	DB ?	; additional sense length
+	CMDSPEC	DD ?	; command-specific info
+	ASC	DB ?	; additional sense code
+	ASCQ	DB ?	; additional sense code qualifier
+	FRUC	DB ?	; field-replaceable unit code
+	SKSV	DB ?	; sense key specific
+	FLDPTR	DW ?	; BIG-ENDIAN field pointer
+	; may be additional info, but we don't request or use it
 ATAPI_REQSEN_DATA	ENDS
 
 ATAPI_EVTSTAT_NOTIF_CMD	STRUC
@@ -969,6 +977,30 @@ REQSEN: CALL    SETUP
         MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_REQUEST_SENSE_CMD.OPCODE],ATAPI_REQUEST_SENSE
 	MOV	ECX,SIZE ATAPI_REQSEN_DATA
         MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_REQUEST_SENSE_CMD.ALLOCL],CL
+	CALL	REQECX
+	TEST	AL,AL
+	JNZ	PROCER
+	; the ASCQ byte MAY contain an up-to-date audio status, so record it
+	; if it does!
+        CMP     CS:[SENSBUF.ASC],0
+	JNZ	PROCER
+	MOV	AL,CS:[SENSBUF.ASCQ]
+	TEST	AL,AUDSTAT
+	JZ	@F
+	CALL	SETASTAT
+@@:	XOR	AL,AL
+	RET
+
+RDTOC:	; read an entry from the CD Table of Contents, in MSF format
+	; AL = desired track number
+	PUSH	AX
+	CALL	SETUP
+        POP	AX
+        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_READ_TOC_CMD.OPCODE],ATAPI_READ_TOC
+        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_READ_TOC_CMD.MSF],ATAPI_SUBCHAN_MSF
+        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_READ_TOC_CMD.TNO],AL
+        MOV     ECX,SIZE ATAPI_TOC_DATA
+        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_READ_TOC_CMD.ALLOCLL],CL
 REQECX: ; here ECX = number of bytes needed
 	DEC	ECX			; # bytes - 1
         OR      ECX,DBC_INT		; set interrupt flag
@@ -999,18 +1031,6 @@ FIN:    LEA	AX,[BP.HBA_PRT.TFD]
         XOR     AX,AX
 PROCER: RET
 
-RDTOC:	; read an entry from the CD Table of Contents, in MSF format
-	; AL = desired track number
-	PUSH	AX
-	CALL	SETUP
-        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_READ_TOC_CMD.OPCODE],ATAPI_READ_TOC
-        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_READ_TOC_CMD.MSF],ATAPI_SUBCHAN_MSF
-        POP	AX	; get track number
-        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_READ_TOC_CMD.TNO],AL
-        MOV     ECX,SIZE ATAPI_TOC_DATA
-        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_READ_TOC_CMD.ALLOCLL],CL
-	JMP	REQECX
-
 RDSUBCH:; read the current subchannel information from the drive
 	; AL = head position format, 0 = LBA, 1 = MSF
 	; AH = desired subchannel information format, or 0 for just header
@@ -1035,9 +1055,8 @@ RDSUBCH:; read the current subchannel information from the drive
 	TEST	AL,AL
 	JNZ	@F
 	; now store the audio status
-	MOV	SI,DX
 	MOV	AL,CS:[CURPBUF.HDR.AUDSTAT]
-	MOV	CS:[SI.CACHED_AUDSTAT.AUDSTAT],AL
+	CALL	SETASTAT
 	XOR	AL,AL	; report success
 @@:	POP	SI
         RET
@@ -1050,6 +1069,22 @@ STOP:   LEA	AX,[BP.HBA_PRT.CMD]
         LEA	AX,[BP.HBA_PRT.CMD]
         CALL    PUTHBA
         RET
+
+SETASTAT:
+	; set the current cached audio status according to AL
+	PUSH	SI
+	MOV	SI,DX
+	CMP	AL,AUDSTAT_FINISHED
+	JB	@F
+	; audio finished or otherwise not playing / paused - clear sectors
+	PUSH	EAX
+	XOR	EAX,EAX
+	MOV	DWORD PTR CS:[SI.CACHED_AUDSTAT.PLAYSEC],EAX
+	MOV	DWORD PTR CS:[SI.CACHED_AUDSTAT.STOPSEC],EAX
+	POP	EAX
+@@:	MOV	CS:[SI.CACHED_AUDSTAT.AUDSTAT],AL
+	POP	SI
+	RET
 
 CHKASTAT:
 	PUSH	SI
