@@ -7,6 +7,7 @@ SATACAP_ID		EQU 12H
 
 COOKED_SECTOR_SIZE	EQU 800H	; 2048 bytes
 RAW_SECTOR_SIZE		EQU 930H
+SUBCHAN_SIZE		EQU 60H		; 96 bytes of subchan data per sector
 
 ATA_SOFTRESET_CMD	EQU 008H	; ATAPI Soft Reset is an ATA command!
 ATA_PACKET_CMD		EQU 0A0H
@@ -476,6 +477,13 @@ IOCTL_QINFO	STRUC
 	AFRAME	DB ?	; frames since start of disc
 IOCTL_QINFO	ENDS
 
+IOCTL_SCINFO	STRUC
+	CMDCODE	DB 13
+	SECTOR	DD ?	; MSF format
+	ADDRESS	DD ?
+	COUNT	DD ?
+IOCTL_SCINFO	ENDS
+
 IOCTL_LOCKDR	STRUC
 	CMDCODE	DB 1
 	DOLOCK	DB ?	; 1 = lock, 0 = unlock, anything else = error
@@ -812,6 +820,16 @@ QINFO:	MOV	AX,1 OR (SUBCHAN_FORMAT_CURPOS SHL 8)	; always MSF
 	MOV     DWORD PTR ES:[SI.IOCTL_QINFO.MIN],EAX
         JMP     EXIT
 
+SCINFO:	MOV	EAX,ES:[SI.IOCTL_SCINFO.ADDRESS]
+	MOV	CS:[XFERAD],EAX
+	MOV	EAX,ES:[SI.IOCTL_SCINFO.SECTOR]
+	MOV	ECX,ES:[SI.IOCTL_SCINFO.COUNT]
+	CALL	REDBOOK2HSG
+	MOV	CS:[SECTOR],EAX
+	MOV	CS:[SECCNT],CX
+	MOV	AL,2
+	JMP	READLP
+
 LDEJECT:; at this point, AX is zero for eject, or 0Ah (i.e. non-zero) for load
 	PUSH	AX
         CALL    SETUP
@@ -869,9 +887,13 @@ READL:  CMP     DS:[BX.REQ_READL.AMODE],1
 	TEST	AX,AX
         JZ      EXIT
         MOV     CS:[SECCNT],AX
-READLP: CALL    SETUP
+        MOV     AL,DS:[BX.REQ_READL.RDMODE]
+READLP: ; here AL = 0 for cooked, 1 for raw, 2 for subchan
+	PUSH	AX
+	CALL    SETUP
+	POP	AX
 	PUSH	SI
-        MOVZX   SI,DS:[BX.REQ_READL.RDMODE]
+        MOVZX   SI,AL
 	MOV	AL,CS:CMDTAB[SI]
         MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_READ_CMD.OPCODE],AL
         MOV     EAX,CS:[SECTOR]
@@ -879,15 +901,23 @@ READLP: CALL    SETUP
         MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_READ_CMD.LBA_BE],EAX
 	; one sector at a time - big-endian so we express as "01 00"
         MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_READ_CMD.LEN_BE],100H
-	TEST	SI,SI	; cooked read?
-	JZ	@F
+	CMP	SI,1	; raw read?
+	JB	FLSET	; cooked --> no extra info
+	JA	SCHONLY
 	; for raw read, include absolutely everything:
 	MOV	GS:[CMD_TBL.ACMD][DI.ATAPI_READ_CD_CMD.FLAGS],RD_SYNC OR RD_HDR OR RD_SHDR OR RD_USER OR RD_EDCC
-@@:     MOVZX	ECX,CS:SECTAB[SI]
+	JMP	FLSET
+SCHONLY:; select R-W subchannel data only, leave FLAGS zero so no other data
+	; gets transferred
+	MOV	GS:[CMD_TBL.ACMD][DI.ATAPI_READ_CD_CMD.DATASEL],4
+FLSET:  MOVZX	ECX,CS:SECTAB[SI]
 	SHL	ECX,4	; paras to bytes
+	MOV	AX,SI
 	POP	SI
+	PUSH	AX
         CALL    REQECX
         AND     AL,AL
+	POP	AX
         JZ      GOOD
 BAD:    CALL    REQSEN
         AND     AL,AL	; will be either zero (i.e. success) or ERROR_GENERAL
@@ -900,12 +930,13 @@ BAD:    CALL    REQSEN
         XLAT
         JMP     ERRORX
 
-GOOD:   MOVZX   SI,DS:[BX.REQ_READL.RDMODE]
+GOOD:   MOV     SI,AX
 	MOVZX	AX,CS:SECTAB[SI]
         MOV     CX,AX
 	SHL	CX,2				; paras to DWORDs
         LES     DI,CS:[XFERAD]
         ADD     WORD PTR CS:[XFERAD+2],AX	; ready for next sector
+	MOV	AX,SI
         LEA     SI,SECBUF
         CLD
         REP     MOVS DWORD PTR ES:[DI],CS:[SI]
@@ -1194,7 +1225,7 @@ TOT_HIVEC EQU	$ - VECT2
 
 ; vectors for IOCTL INPUT requests
 IVEC    DW      GETHDR,LOCHEAD,UNKCMD,UNKCMD,UNKCMD,UNKCMD,DEVST,SECSIZ
-        DW      VOLSIZ,MEDIA,ADINFO,ATINFO,QINFO
+        DW      VOLSIZ,MEDIA,ADINFO,ATINFO,QINFO,SCINFO
 TOT_IVEC EQU	$ - IVEC
 ; vectors for IOCTL OUTPUT requests
 OVEC    DW      LDEJECT,LOCKDR,DORESET,UNKCMD,UNKCMD,LDEJECT
@@ -1222,8 +1253,10 @@ ERRTAB  DB      ERR_GENERAL		; NO SENSE
 ; table to convert read mode to sector size in paragraphs
 SECTAB	DB	COOKED_SECTOR_SIZE SHR 4
 	DB	RAW_SECTOR_SIZE SHR 4
+	DB	SUBCHAN_SIZE SHR 4
 ; and to corresponding ATAPI command
 CMDTAB	DB	ATAPI_READ
+	DB	ATAPI_READ_CD
 	DB	ATAPI_READ_CD
 ; table to convert subchan data format to expected size
 SUBCTAB	DB	SIZE ATAPI_SUBCHAN_HDR	; no subchan data, just the header
