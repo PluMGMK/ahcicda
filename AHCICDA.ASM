@@ -40,6 +40,26 @@ ATAPI_MEDSTAT_EJECTREQ	EQU 1		; user has pressed eject button
 ATAPI_MEDSTAT_NEWMEDIA	EQU 2		; new media received, ready to access
 ATAPI_MEDSTAT_REMOVAL	EQU 3		; media has been removed
 
+; return code bitfields for DOS driver
+STATUS_ERROR		EQU 8000H
+STATUS_BUSY		EQU 0200H	; basically means audio playing
+STATUS_DONE		EQU 0100H
+STATUS_ERRCODE_FLD	EQU 00FFH	; lower byte is the error code
+; error codes
+ERR_WRITE_PROTECT	EQU 00H		; write-protect violation
+ERR_UNKNOWN_UNIT	EQU 01H
+ERR_NOT_READY		EQU 02H
+ERR_UNKNOWN_CMD		EQU 03H
+ERR_CRC			EQU 04H
+ERR_BAD_STRUC_LEN	EQU 05H
+ERR_SEEK		EQU 06H
+ERR_UNKNOWN_MEDIA	EQU 07H
+ERR_SECTOR_NOTFOUND	EQU 08H
+ERR_WRITE_FAULT		EQU 0AH
+ERR_READ_FAULT		EQU 0BH
+ERR_GENERAL		EQU 0CH
+ERR_DISC_CHANGE		EQU 0FH		; invalid disc change (huh?)
+
 ; structures
 SATACAP	STRUC	; SATA capability registers in PCI config space
 	CID	DB SATACAP_ID
@@ -174,6 +194,65 @@ ATAPI_MEDSTAT_DATA	STRUC
 	SLOTN	DB ?	; last applicable slot
 ATAPI_MEDSTAT_DATA	ENDS
 
+REQ_HDR		STRUC
+	LEN	DB ?
+	UNIT	DB ?
+	CMDCODE	DB ?
+	STATUS	DW ?
+		DQ ?	; reserved
+REQ_HDR		ENDS
+
+REQ_INIT	STRUC
+		REQ_HDR <0>
+	UNITS	DB 0
+	ENDOFF	DW ?
+	ENDSEG	DW ?
+	BPBPTR	DD ?
+	BDEVNUM	DB 0
+REQ_INIT	ENDS
+
+REQ_IOCTLI	STRUC
+		REQ_HDR <?>
+	MEDDESC	DB 0
+	ADDRESS	DD ?
+	COUNT	DW ?
+	START	DW 0
+		DD 0
+REQ_IOCTLI	ENDS
+
+REQ_READL	STRUC
+		REQ_HDR <?>
+	AMODE	DB ?
+	ADDRESS	DD ?
+	COUNT	DW ?
+	SECTOR	DD ?
+	RMODE	DB ?
+	ILSIZE	DB ?
+	ILSKIP	DB ?
+REQ_READL	ENDS
+
+IOCTL_GETHDR	STRUC
+	CMDCODE	DB 0
+	HDROFF	DW ?
+	HDRSEG	DW ?
+IOCTL_GETHDR	ENDS
+
+IOCTL_DEVST	STRUC
+	CMDCODE	DB 6
+	DEVSTAT	DD ?
+IOCTL_DEVST	ENDS
+
+IOCTL_SECSIZ	STRUC
+	CMDCODE	DB 7
+	RDMODE	DB ?
+	SECSIZE	DW ?
+IOCTL_SECSIZ	ENDS
+
+IOCTL_MEDIA	STRUC
+	CMDCODE	DB 9
+	MEDBYTE	DB ?
+IOCTL_MEDIA	ENDS
+
 ; bitfields
 ; for BARINFO:
 BARLOC	EQU	0Fh	; BAR location in PCI address space, in DWORDS
@@ -218,6 +297,17 @@ IMMED	EQU	1
 SKEY_FD	EQU	0FH	; lower four bits are sense key
 ILI	EQU	20H	; illegal length indicator
 
+; for DEVSTAT:
+DOOROPN	EQU	001H
+DOORLCK	EQU	002H	; bit set => UNlocked!
+RAWREAD	EQU	004H
+RDWRITE	EQU	008H	; we will never support this!
+AUDIO	EQU	010H
+INTERLV	EQU	020H
+PREFTCH	EQU	080H
+AUDCHAN	EQU	100H	; supports audio channel manipulation
+REDBOOK	EQU	200H
+
 CODE    SEGMENT
 	ASSUME  CS:CODE
         ORG     0
@@ -239,35 +329,35 @@ ENTRY:  CLD
 	PUSH    DS
 	PUSH    ES
 	LDS     BX,DWORD PTR CS:[HDROFF]
-	MOV     AL,DS:[BX+2]
+	MOV     AL,DS:[BX.REQ_HDR.CMDCODE]
         AND     AL,AL
         JZ      NOUNIT
         MOV     AL,CS:[COUNT]
-        CMP     DS:[BX+1],AL
-        MOV     AL,1
+        CMP     DS:[BX.REQ_HDR.UNIT],AL
+        MOV     AL,ERR_UNKNOWN_UNIT
         JNC     ERRORX
 NOUNIT: SUB     AH,AH
-	MOV     AL,DS:[BX+2]
+	MOV     AL,DS:[BX.REQ_HDR.CMDCODE]
         ADD     AL,AL
         JC      HIGHV
         CMP     AL,TOT_LOVEC
-        JNC     ERROR3
+        JNC     UNKCMD
 	MOV     SI,OFFSET VECTOR
 LOWVEC: ADD     SI,AX
         JMP     WORD PTR CS:[SI]
 HIGHV:  CMP     AL,TOT_HIVEC
-        JNC     ERROR3
+        JNC     UNKCMD
         MOV     SI,OFFSET VECT2
         JMP     LOWVEC
 
-ERROR3: MOV     AL,3
-ERRORX: MOV     AH,81H
+UNKCMD: MOV     AL,ERR_UNKNOWN_CMD
+ERRORX: MOV     AH,HIGH (STATUS_ERROR OR STATUS_DONE)
         STC
         JMP     EXIT1
-EXIT:   MOV     AX,100H
+EXIT:   MOV     AX,STATUS_DONE
         CLC
 EXIT1:  LDS     BX,DWORD PTR CS:[HDROFF]
-        MOV     DS:[BX+3],AX
+        MOV     DS:[BX.REQ_HDR.STATUS],AX
         MOV     CS:[EXVAL],AX
 	POP     ES
 	POP     DS
@@ -275,24 +365,24 @@ EXIT1:  LDS     BX,DWORD PTR CS:[HDROFF]
         MOV     AX,CS:[EXVAL]
         RETF
 
-IOCTLI: LES     SI,FAR PTR DS:[BX+14]
+IOCTLI: LES     SI,FAR PTR DS:[BX.REQ_IOCTLI.ADDRESS]
         MOV     AL,ES:[SI]
         CMP     AL,(TOT_IVEC SHR 1)
-        JNC     ERROR3
+        JNC     UNKCMD
         MOV     DI,OFFSET IVEC
 IOCTL:  ADD     AL,AL
         SUB     AH,AH
         ADD     DI,AX
         JMP     WORD PTR CS:[DI]
 
-GETHDR: MOV     WORD PTR ES:[SI+1],0
-        MOV     ES:[SI+3],CS
+GETHDR: MOV     WORD PTR ES:[SI.IOCTL_GETHDR.HDROFF],OFFSET BASE
+        MOV     ES:[SI.IOCTL_GETHDR.HDRSEG],CS
         JMP     EXIT
 
-DEVST:  MOV     DWORD PTR ES:[SI+1],2           ;DOOR LOCK ? OPEN=1 UNLOCK=2
+DEVST:  MOV     DWORD PTR ES:[SI.IOCTL_DEVST.DEVSTAT],DOORLCK
         JMP     EXIT
 
-SECSIZ: MOV     WORD PTR ES:[SI+2],COOKED_SECTOR_SIZE
+SECSIZ: MOV     WORD PTR ES:[SI.IOCTL_SECSIZ.SECSIZE],COOKED_SECTOR_SIZE
         JMP     EXIT
 
 MEDIA:
@@ -323,9 +413,9 @@ MEDIA:
         JNZ     MEDCHG
         TEST    AH,2
         JZ      MEDCHG
-        MOV     BYTE PTR ES:[SI+1],1
+        MOV     BYTE PTR ES:[SI.IOCTL_MEDIA.MEDBYTE],1	; media not changed
         JMP     MEDEND
-MEDCHG: MOV     BYTE PTR ES:[SI+1],0
+MEDCHG: MOV     BYTE PTR ES:[SI.IOCTL_MEDIA.MEDBYTE],0	; don't know if changed
 MEDEND: PUSH    SI
         CALL    SETUP
         CALL    REQSEN
@@ -337,22 +427,20 @@ MEDEND: PUSH    SI
         POP     DS
         AND     AL,SKEY_FD
         JZ      EXIT
-        MOV     BYTE PTR ES:[SI+1],0
-        CMP     AL,6
+        MOV     BYTE PTR ES:[SI.IOCTL_MEDIA.MEDBYTE],0	; don't know if changed
+        CMP     AL,6				; UNIT ATTENTION
         JZ      MEDEND
         JMP     EXIT
 
-;       +1=UNIT +14=ADDRESS +18=SEC COUNT +20=START SEC
-
-READL:  CMP     BYTE PTR DS:[BX+13],0
-        JNZ     ERROR3
-        CMP     BYTE PTR DS:[BX+24],0
-        JNZ     ERROR3
-        MOV     EAX,DS:[BX+14]
+READL:  CMP     DS:[BX.REQ_READL.AMODE],0
+        JNZ     UNKCMD
+        CMP     DS:[BX.REQ_READL.RMODE],0
+        JNZ     UNKCMD
+        MOV     EAX,DS:[BX.REQ_READL.ADDRESS]
         MOV     CS:[XFERAD],EAX
-        MOV     AX,DS:[BX+18]
+        MOV     AX,DS:[BX.REQ_READL.COUNT]
         MOV     CS:[SECCNT],AX
-        MOV     EAX,DS:[BX+20]
+        MOV     EAX,DS:[BX.REQ_READL.SECTOR]
         MOV     CS:[SECTOR],EAX
 READLP: CMP     WORD PTR CS:[SECCNT],0
         JZ      EXIT
@@ -383,7 +471,7 @@ READLP: CMP     WORD PTR CS:[SECCNT],0
         JZ      GOOD
         CALL    SETUP
         CALL    REQSEN
-        AND     AL,AL
+        AND     AL,AL	; will be either zero (i.e. success) or ERROR_GENERAL
         JNZ     ERRORX
         MOV     CX,CS:[BUFFSEG]
         MOV     DS,CX
@@ -410,7 +498,7 @@ GOOD:   PUSH    DS
         JMP     READLP
 
 SETUP:  XOR     AH,AH
-        MOV     AL,DS:[BX+1]
+        MOV     AL,DS:[BX.REQ_HDR.UNIT]
         ADD     AL,AL
         MOV     BP,OFFSET PORT
         ADD     BP,AX
@@ -523,7 +611,7 @@ WAITEN: MOV     AX,BP
         AND     EAX,EAX
         JZ      WAITEN
 FINERR: CALL    STOP
-        MOV     AL,12
+        MOV     AL,ERR_GENERAL
         JMP     PROCER
 FIN:    MOV     AX,BP
         ADD     AX,HBA_PRT.TFD
@@ -635,24 +723,40 @@ PUTMEM: PUSH    EDX                     ;EAX = ADDR  ECX = VALUE
         POP     EDX
         RET
 
-; vectors for requests < 80h
-VECTOR  DW      INIT,ERROR3,ERROR3,IOCTLI,ERROR3,ERROR3,ERROR3,ERROR3
-        DW      ERROR3,ERROR3,ERROR3,ERROR3,ERROR3,EXIT,EXIT
+; vectors for requests < 80h (general block/char device command codes)
+VECTOR  DW      INIT,UNKCMD,UNKCMD,IOCTLI,UNKCMD,UNKCMD,UNKCMD,UNKCMD
+        DW      UNKCMD,UNKCMD,UNKCMD,UNKCMD,UNKCMD,EXIT,EXIT
 TOT_LOVEC EQU	$ - VECTOR
 
-; vectors for requests >= 80h
-VECT2   DW      READL,ERROR3,EXIT
+; vectors for requests >= 80h (CD-specific command codes)
+VECT2   DW      READL,UNKCMD,EXIT
 TOT_HIVEC EQU	$ - VECT2
 
 ; vectors for IOCTL INPUT requests
-IVEC    DW      GETHDR,ERROR3,ERROR3,ERROR3,ERROR3,ERROR3,DEVST,SECSIZ
-        DW      ERROR3,MEDIA
+IVEC    DW      GETHDR,UNKCMD,UNKCMD,UNKCMD,UNKCMD,UNKCMD,DEVST,SECSIZ
+        DW      UNKCMD,MEDIA
 TOT_IVEC EQU	$ - IVEC
 
 HDROFF  DW      0
 HDRSEG  DW      0
 EXVAL   DW      0
-ERRTAB  DB      12,12,2,4,12,0,15,8,8,12,12,12,12,12,12,12
+; table to translate sense key codes to DOS errors:
+ERRTAB  DB      ERR_GENERAL		; NO SENSE
+	DB	ERR_GENERAL		; RECOVERED ERROR
+	DB	ERR_NOT_READY		; NOT READY
+	DB	ERR_CRC			; MEDIUM ERROR
+	DB	ERR_GENERAL		; HARDWARE ERROR
+	DB	ERR_WRITE_PROTECT	; ILLEGAL REQUEST
+	DB	ERR_DISC_CHANGE		; UNIT ATTENTION
+	DB	ERR_SECTOR_NOTFOUND	; DATA PROTECT
+	DB	ERR_SECTOR_NOTFOUND	; reserved
+	DB	ERR_GENERAL		; reserved
+	DB	ERR_GENERAL		; reserved
+	DB	ERR_GENERAL		; ABORTED COMMAND
+	DB	ERR_GENERAL
+	DB	ERR_GENERAL
+	DB	ERR_GENERAL		; MISCOMPARE
+	DB	ERR_GENERAL		; reserved
 XFERAD  DD      0
 SECCNT  DW      0
 SECTOR  DD      0
@@ -666,10 +770,16 @@ BUFFSEG DW      0
 
         ALIGN   16
 
-INIT:   MOV     WORD PTR DS:[BX+14],OFFSET INIT
+INIT:   MOV     DS:[BX.REQ_INIT.ENDOFF],OFFSET INIT
         MOV     AX,CS
-        ADD     AX,80H
-        MOV     DS:[BX+16],AX
+	; Adjusting the segment, like so, reserves us a full sector of memory
+	; beginning at INIT (which is code we can discard), which we then use
+	; to read in one sector at a time. We then copy the sectors one-by-one
+	; to the requested destination buffer - this means we never have to
+	; mess around with alignment, or (hopefully) with mismatched physical /
+	; virtual addresses. So no VDS support needed here!
+        ADD     AX,COOKED_SECTOR_SIZE SHR 4
+        MOV     DS:[BX.REQ_INIT.ENDSEG],AX
         PUSH    DS
         PUSH    CS
         POP     DS
@@ -677,7 +787,7 @@ INIT:   MOV     WORD PTR DS:[BX+14],OFFSET INIT
         MOV     AH,9
         INT     21H
         POP     DS
-        LDS     SI,DS:[BX+12H]
+        LDS     SI,DS:[BX.REQ_INIT.BPBPTR]
 ARG:    LODSB
         CMP     AL,' '
         JC      BADARG
@@ -706,7 +816,7 @@ ARG1:   LODSB
 ARG2:   STOSB
         LOOP    ARG1
 DONE:   LDS     BX,DWORD PTR CS:[HDROFF]
-        LDS     SI,DS:[BX+12H]
+        LDS     SI,DS:[BX.REQ_INIT.BPBPTR]
         MOV     BP,1
 ARGC:   LODSB
         CMP     AL,' '
@@ -838,6 +948,8 @@ GETCT:  MOV     AX,DS:[SI]
         INT     21H
         XOR     EAX,EAX
         XOR     EDX,EDX
+	; here we set the single-sector buffer address to overwrite the INIT
+	; code, having reserved a sector's worth of memory at the beginning.
         MOV     AX,CS
         SHL     EAX,4
         MOV     DX,OFFSET INIT
@@ -859,7 +971,7 @@ NG1:    PUSH    CS
         MOV     AH,9
         INT     21H
         MOV     WORD PTR CS:[BASE+4],0
-        JMP     ERROR3
+        JMP     UNKCMD
 
 MESS    DB      13,10,'AHCI Optical Drive Driver  Version 1.1',13,10
         DB      'Copyright (c) 2018, by Rudolph R. Loew',13,10
