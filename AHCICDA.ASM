@@ -469,6 +469,8 @@ ENTRY:  CLD
         PUSHAD
 	PUSH    DS
 	PUSH    ES
+	PUSH	FS	; if we have PUSHAD, we also have FS
+	MOV	FS,CS:[BUFFSEG]
 	LDS     BX,DWORD PTR CS:[HDROFF]
 	MOV     AL,DS:[BX.REQ_HDR.CMDCODE]
         AND     AL,AL
@@ -500,6 +502,7 @@ EXIT:   MOV     AX,STATUS_DONE
 EXIT1:  LDS     BX,DWORD PTR CS:[HDROFF]
         MOV     DS:[BX.REQ_HDR.STATUS],AX
         MOV     CS:[EXVAL],AX
+	POP	FS
 	POP     ES
 	POP     DS
         POPAD
@@ -548,13 +551,10 @@ LOCHEAD:MOVZX	AX,ES:[SI.IOCTL_LOCHEAD.AMODE]
         CALL    PUTMEM
         CALL    REQECX
 	POP	SI
-        PUSH    DS
-        MOV     DS,CS:[BUFFSEG]
-	MOV	EAX,DS:[SUBCHAN_CURPOS_DATA.APOS]
+	MOV	EAX,FS:[SUBCHAN_CURPOS_DATA.APOS]
 	BSWAP	EAX
 	MOV     ES:[SI.IOCTL_LOCHEAD.HEADLOC],EAX
-	CMP	DS:[SUBCHAN_CURPOS_DATA.HDR.AUDSTAT],AUDSTAT_PLAYING
-        POP     DS
+	CMP	FS:[SUBCHAN_CURPOS_DATA.HDR.AUDSTAT],AUDSTAT_PLAYING
         JNE     EXIT
 	; if audio is playing, set busy bit too
 	MOV	AX,STATUS_BUSY OR STATUS_DONE
@@ -577,26 +577,23 @@ DEVST:  PUSH	SI
         CALL    PUTMEM
         CALL    REQECX
         POP     SI
-        PUSH    DS
-        MOV     DS,CS:[BUFFSEG]
 	MOV	EAX,REDBOOK	; we always support RedBook addressing, in code
-	CMP	DS:[ATAPI_MODE_HDR.MEDTYPE],ATAPI_MEDTYPE_DOOROPEN
+	CMP	FS:[ATAPI_MODE_HDR.MEDTYPE],ATAPI_MEDTYPE_DOOROPEN
 	JNE	@F
 	; supposedly the MEDTYPE field is "reserved obsolete" in newer versions
 	; of the spec, in which case we will never report "DOOROPN" - which the
 	; old version never did anyway, so that's fine!
 	OR	AL,DOOROPN
-@@:	TEST	DS:[ATAPI_CAP_MECHSTAT_RET.PG.MECH],LOCKST
+@@:	TEST	FS:[ATAPI_CAP_MECHSTAT_RET.PG.MECH],LOCKST
 	JNZ	@F
 	OR	AL,DOORLCK	; UNlocked
-@@:	TEST	DS:[ATAPI_CAP_MECHSTAT_RET.PG.DATARD],CDDA
+@@:	TEST	FS:[ATAPI_CAP_MECHSTAT_RET.PG.DATARD],CDDA
 	JZ	@F
 	OR	AL,RAWREAD
-@@:	TEST	DS:[ATAPI_CAP_MECHSTAT_RET.PG.PLCAPS],PLAUDIO
+@@:	TEST	FS:[ATAPI_CAP_MECHSTAT_RET.PG.PLCAPS],PLAUDIO
 	JZ	@F
 	OR	AL,AUDIO
-@@:     POP     DS
-	MOV     ES:[SI.IOCTL_DEVST.DEVSTAT],EAX
+@@:     MOV     ES:[SI.IOCTL_DEVST.DEVSTAT],EAX
         JMP     EXIT
 
 SECSIZ: LEA     BX,OFFSET SECTAB
@@ -627,10 +624,7 @@ MEDIA:
         POP     SI
         AND     AL,AL
         JNZ     MEDCHG
-        PUSH    DS
-        MOV     DS,CS:[BUFFSEG]
-        MOV     AX,WORD PTR DS:[ATAPI_EVTSTAT_HDR.DATA + ATAPI_MEDSTAT_DATA.STATUS]
-        POP     DS
+        MOV     AX,WORD PTR FS:[ATAPI_EVTSTAT_HDR.DATA + ATAPI_MEDSTAT_DATA.STATUS]
         AND     AL,AL
         JNZ     MEDCHG
         TEST    AH,2
@@ -642,10 +636,7 @@ MEDEND: PUSH    SI
         CALL    SETUP
         CALL    REQSEN
         POP     SI
-        PUSH    DS
-        MOV     DS,CS:[BUFFSEG]
-        MOV     AL,DS:[ATAPI_REQSEN_DATA.SKEY_IL]
-        POP     DS
+        MOV     AL,FS:[ATAPI_REQSEN_DATA.SKEY_IL]
         AND     AL,SKEY_FD
         JZ      EXIT
         MOV     BYTE PTR ES:[SI.IOCTL_MEDIA.MEDBYTE],0	; don't know if changed
@@ -764,8 +755,7 @@ BAD:    CALL    SETUP
         CALL    REQSEN
         AND     AL,AL	; will be either zero (i.e. success) or ERROR_GENERAL
         JNZ     ERRORX
-        MOV     DS,CS:[BUFFSEG]
-        MOV     AL,DS:[ATAPI_REQSEN_DATA.SKEY_IL]
+        MOV     AL,FS:[ATAPI_REQSEN_DATA.SKEY_IL]
         AND     AL,SKEY_FD
         PUSH    CS
         POP     DS
@@ -773,18 +763,15 @@ BAD:    CALL    SETUP
         XLAT
         JMP     ERRORX
 
-GOOD:   PUSH    DS
-        MOVZX   SI,DS:[BX.REQ_READL.RDMODE]
+GOOD:   MOVZX   SI,DS:[BX.REQ_READL.RDMODE]
 	MOVZX	AX,CS:SECTAB[SI]
         MOV     CX,AX
 	SHL	CX,2				; paras to DWORDs
         LES     DI,CS:[XFERAD]
         ADD     WORD PTR CS:[XFERAD+2],AX	; ready for next sector
-        MOV     DS,CS:[BUFFSEG]
         XOR     SI,SI
         CLD
-        REP     MOVSD
-        POP     DS
+        REP     MOVS DWORD PTR ES:[DI],FS:[SI]
         INC     DWORD PTR CS:[SECTOR]
         DEC     WORD PTR CS:[SECCNT]
         JMP     READLP
