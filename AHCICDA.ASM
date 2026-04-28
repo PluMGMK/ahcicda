@@ -484,6 +484,14 @@ IOCTL_SCINFO	STRUC
 	COUNT	DD ?
 IOCTL_SCINFO	ENDS
 
+IOCTL_UPC	STRUC
+	CMDCODE	DB 14
+	CTLADR	DB ?
+	UPCEAN	DB 7 DUP (?)
+	ZERO	DB 0
+	AFRAME	DB ?
+IOCTL_UPC	ENDS
+
 IOCTL_LOCKDR	STRUC
 	CMDCODE	DB 1
 	DOLOCK	DB ?	; 1 = lock, 0 = unlock, anything else = error
@@ -829,6 +837,33 @@ SCINFO:	MOV	EAX,ES:[SI.IOCTL_SCINFO.ADDRESS]
 	MOV	CS:[SECCNT],CX
 	MOV	AL,2
 	JMP	READLP
+
+UPCEAN:	; TODO: test this code
+	MOV	AX,SUBCHAN_FORMAT_CATNO SHL 8
+	CALL	RDSUBCH
+        AND     AL,AL
+        JNZ     BAD
+	CMP	CS:[UPCBUF.MCVAL],AL	; AL == 0
+	MOV	AL,ERR_SECTOR_NOTFOUND
+	JZ	ERRORX
+	; if we have valid data, then the following fields are implicit:
+	MOV	ES:[SI.IOCTL_UPC.CTLADR],SUBCHAN_FORMAT_CATNO
+	MOV	WORD PTR ES:[SI.IOCTL_UPC.ZERO],0
+	LEA	DI,[SI.IOCTL_UPC.UPCEAN]
+	LEA	SI,[UPCBUF.UPC]
+	MOV	CX,SIZE IOCTL_UPC.UPCEAN
+	CLD
+	; The drive gives us ASCII numbers, so lower nibble of each one is a
+	; binary digit (0-9) and the upper nibble is always 3. MSCDEX wants
+	; us to pack the binary digits into seven bytes, with the high-order
+	; nibble of each one corresponding to the FIRST digit in each pair
+@@:	LODS	WORD PTR CS:[SI]
+	SHL	AL,4	; first digit --> upper nibble
+	AND	AH,0Fh	; second digit --> lower nibble
+	OR	AL,AH	; pack 'em together
+	STOSB
+	LOOP	@B
+	JMP	EXIT
 
 LDEJECT:; at this point, AX is zero for eject, or 0Ah (i.e. non-zero) for load
 	PUSH	AX
@@ -1225,7 +1260,7 @@ TOT_HIVEC EQU	$ - VECT2
 
 ; vectors for IOCTL INPUT requests
 IVEC    DW      GETHDR,LOCHEAD,UNKCMD,UNKCMD,UNKCMD,UNKCMD,DEVST,SECSIZ
-        DW      VOLSIZ,MEDIA,ADINFO,ATINFO,QINFO,SCINFO
+        DW      VOLSIZ,MEDIA,ADINFO,ATINFO,QINFO,SCINFO,UPCEAN
 TOT_IVEC EQU	$ - IVEC
 ; vectors for IOCTL OUTPUT requests
 OVEC    DW      LDEJECT,LOCKDR,DORESET,UNKCMD,UNKCMD,LDEJECT
@@ -1283,6 +1318,7 @@ PBUFF   DD      0
 ; will be getting in this buffer!
 SECBUF	LABEL	BYTE			; data read from a CD sector itself
 CURPBUF	LABEL	SUBCHAN_CURPOS_DATA
+UPCBUF	LABEL	SUBCHAN_CATNO_DATA
 MECHBUF	LABEL	ATAPI_CAP_MECHSTAT_RET
 CAPBUF	LABEL	ATAPI_CAPACITY_DATA
 STATBUF	LABEL	ATAPI_MEDSTAT_DATA
