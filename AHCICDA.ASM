@@ -616,7 +616,8 @@ PMP_FLD	EQU	0F0H	; port multiplier port
 ; for PMP_C:
 CMDBIT	EQU	80H	; 1 = command, 0 = control
 ; for DBC_I:
-DBC_INT	EQU	1 SHL 31; interrupt on completion of PRDT entry
+DBC_I_B	EQU	31	; interrupt on completion of PRDT entry
+DBC_INT	EQU	1 SHL DBC_I_B
 ; for I_LUN:
 IMMED	EQU	1
 ; for SKEY_IL:
@@ -1078,7 +1079,7 @@ READSU: ; here AL = 0 for cooked, 1 for raw, 2 for subchan
 	STOS	ES:[DI.PRDT_ENTRY.DBC_I-12]
 	LOOP	@B
 	; set interrupt flag on the last entry
-        OR      ES:[DI.PRDT_ENTRY.DBC_I-(SIZE PRDT_ENTRY)],DBC_INT
+        OR      BYTE PTR ES:[DI.PRDT_ENTRY.DBC_I+3-(SIZE PRDT_ENTRY)],(1 SHL (DBC_I_B - 3*8))
 	CALL	DOIT
 	TEST	AL,AL
 	PUSHF
