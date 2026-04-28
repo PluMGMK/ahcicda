@@ -1,11 +1,14 @@
                        AHCI CD/DVD DOS DRIVER
 
-                             Version 1.1
+                             Version 2.0
 
-                              01/04/2019
+                              2026-04-28
 
                        Copyright (C) 2018-2019
                           By Rudolph R. Loew
+
+                    Optimizations & Enhancements
+                          By PluMGMK, 2026
                              
                              
 
@@ -27,18 +30,8 @@ AHCI capable Motherboard and/or Card(s).
 
 CONTENTS
 
-AHCICD.SYS      AHCI CD/DVD Driver
+AHCICDA.SYS     AHCI CD/DVD Driver with Audio Support
 README.TXT      This File
-LICENSE.TXT     License File
-HISTORY.TXT     Revision History
-
-
-
-LICENSE
-
-Read the Licensing terms and conditions in the LICENSE.TXT file before
-using this Software Program. Usage of any of the Programs constitutes
-acceptance of all of the terms and conditions in the LICENSE.TXT file.
 
 
 
@@ -60,23 +53,23 @@ placed in the Emulated Floppy Boot Section and would be accessed via A:.
 A Drive Letter is then assigned by MSCDEX which can be used to access the CD,
 DVD or Blu-Ray.
 
-AHCICD has not been tested with alternative Drivers such as SHSUCDX.
+AHCICDA has not been tested with alternative Drivers such as SHSUCDX.
 
 
 
 INSTALLATION
 
-Place the AHCICD.SYS File in a known accessible place such as the root
+Place the AHCICDA.SYS File in a known accessible place such as the root
 folder of the A: or C: Drive.
 
 Edit the appropriate CONFIG.SYS File and add the following line after the
 other DEVICEHIGH= or DEVICE= Lines:
 
-DEVICEHIGH=<path>AHCICD.SYS /D:name [/C:#]
+DEVICEHIGH=<path>AHCICDA.SYS /D:name [/C:#]
 
 or
 
-DEVICE=<path>AHCICD.SYS /D:Devname [/C:#]
+DEVICE=<path>AHCICDA.SYS /D:Devname [/C:#]
 
 <path> is the Path to the File. Only required if the File is not in the Root
 of the same Drive.
@@ -94,7 +87,7 @@ The first Controller is Number 0, the next is Number 1 etc.
 Edit the appropriate AUTOEXEC.BAT File.
 
 If there is an existing MSCDEX (or alternative) entry, edit or add the
-Devname specified with AHCICD.SYS.
+Devname specified with AHCICDA.SYS.
 
 ex. MSCDEX /D:OEMCD001 /D:OEMCD002 <other options>
 
@@ -106,7 +99,7 @@ CD, otherwise the end, as follows:
 <path> is the Path to the File. Only required if the File is not in the Root
 of the same Drive.
 
-Devname is the Driver Name that was specified by AHCICD.SYS.
+Devname is the Driver Name that was specified by AHCICDA.SYS.
 Devname is not case sensitive.
 
 Other Options may be specified such as starting Drive Letter. See MSCDEX
@@ -116,13 +109,13 @@ Documentation for further information.
 
 WINDOWS INSTALLATION CD
 
-If you are adding the AHCICD.SYS Driver to a Windows 95, 98, 98SE, or ME
+If you are adding the AHCICDA.SYS Driver to a Windows 95, 98, 98SE, or ME
 Installation CD, do the following:
 
 1. Extract the 1.44MB Boot Image from the CD.
 2. Extract the Files from the Boot Image, or raw copy the Boot Image to a
    Floppy Disk.
-3. Copy the AHCICD.SYS File to the Folder or Floppy holding the Files.
+3. Copy the AHCICDA.SYS File to the Folder or Floppy holding the Files.
 4. Edit the CONFIG.SYS and AUTOEXEC.BAT as described above where there are
    other DOS CD Drivers present.
 5. Rebuild the Boot Image.
@@ -147,7 +140,7 @@ also connected to the AHCI Controller, you will need to purchase my Windows
 
 LIMITATIONS
 
-AHCICD.SYS will not work with BIOSes that do not activate the AHCI Protocol
+AHCICDA.SYS will not work with BIOSes that do not activate the AHCI Protocol
 when set to AHCI Mode. Contact Author for further information.
 
 Not tested with MSCDEX alternatives or with FREEDOS.
@@ -165,64 +158,40 @@ and ME. This eliminates "Compatibility Mode" operation for Hard Drives and
 Optical Drives connected to AHCI Controllers. Performance is significantly
 increased and stability in improved.
 
+It is best to download the patched version from the "ahci.zip" link here:
+http://sweetlow.orgfree.com/download/
 
 
-ORDERING
 
-To purchase additional copies of this Software for other Computers:
-Send $10 US + $1 S&H per copy to:
+PluM - A NOTE ON MY WORKFLOW
 
-To purchase the Windows 95/98/98SE/ME AHCI Driver:
-Send $20 US + $1 S&H per copy to:
+This is the first project I've worked on using Git running directly on
+Windows 98! How did I do that? Well, first I got cygwin-legacy, from:
+http://www.crouchingtigerhiddenfruitbat.org/cygwin/timemachine.html
+Note that as well as the "-X" option, I needed to pass "-O" to the setup
+program, otherwise it would hang trying to download the mirrors list.
 
-Rudolph Loew
-506 Bieling Rd.
-Elmont, NY 11003
-USA
+Unfortunately, simply installing git from the cygwin repo wasn't good
+enough, because several commands (including "commit") would just crash
+with an "mmap failed" message. I needed to download the source package
+(also using the setup program), extract it and apply the patches, and
+compile it myself with the NO_MMAP option.
 
-Payment can be made as follows:
+To compile it, I needed to install the "binutils", "make" and "gcc4"
+packages in cygwin, and then I ran this command in bash, in the source
+directory of git itself:
 
-1. Cash
-2. Money Order drawn on a US Bank or Post Office
-3. Personal Check drawn on a US Bank (Delivery made after Check clears)
-4. International Postal Money Order accepted by the US Postal Service
-5. Paypal to rloew@hotmail.com
-6. Western Union
+/usr/bin/make prefix=/usr NO_MMAP=1 CC=gcc-4
 
-Warning: International Checks or Money Orders, not described above, will not
-be accepted and will not be returned without an additional $2 US handling
-charge.
+This generated a git.exe file, and accompanying DLLs, which worked!
 
-Other Payment terms and methods may be available through authorized
-Distributors of this Product. The following is a list of authorized
-Distributors at this time:
+That said, I didn't attempt to set up pushing to GitHub - for that I just
+reboot into Linux and run "git remote" and "git push" commands from the
+repo directory!
 
-C. C. Anderson  http://slesarc.x10hosting.com
-
-Delivery is by E-Mail. You MUST include the E-Mail address you want the
-Software to be sent to.
-Please type or print your E-Mail address clearly. Sending me an E-Mail when
-you place an order will insure that I have your correct E-Mail address.
-
-Prices and Terms may change at any time.
-
-For additional information or help placing your order,
-I can be reached in the following ways:
-
-E-Mail: rloew@hotmail.com
-Phone:  1-516-352-9078
 
 
 QUESTIONS AND COMMENTS
 
 Please direct any questions or comments about the Program or the
-Documentation to me at rloew@hotmail.com or as described under ORDERING.
-Please send any Bug Reports to rloew@hotmail.com.
-
-
-MAILING LIST
-
-If you would like to be notified about updates and/or fixes or other products
-from Rudolph Loew, E-Mail me at rloew@hotmail.com and ask to be put on my
-Mailing list. Your E-Mail address will not be given out nor will you receive
-any unsolicited mail. You can unsubscribe at any time.
+Documentation to PluMGMK, by raising an issue on the GitHub repo.
