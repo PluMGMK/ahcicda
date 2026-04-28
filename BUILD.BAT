@@ -1,0 +1,2 @@
+jwasmr -bin AHCICDA.ASM
+move AHCICDA.BIN AHCICDA.SYS

@@ -637,7 +637,7 @@ NG1:    PUSH    CS
 MESS    DB      13,10,'AHCI Optical Drive Driver  Version 1.1',13,10
         DB      'Copyright (c) 2018, by Rudolph R. Loew',13,10
         DB      'All Rights Reserved',13,10,13,10,24H
-MESS2   DB      'SYNTAX: DEVICE=AHCICD.SYS /D:devname /C:#',13,10,13,10,24H
+MESS2   DB      'SYNTAX: DEVICE=AHCICDA.SYS /D:devname /C:#',13,10,13,10,24H
 MESS3   DB      'No AHCI Optical Disk Found',13,10,13,10,24H
 MESS4   DB      '  AHCI Optical Disk(s) Found',13,10,13,10,24H
 MESS5   DB      'AHCI Controller not in AHCI Mode',13,10,13,10,24H
