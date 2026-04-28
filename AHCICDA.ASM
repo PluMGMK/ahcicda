@@ -42,7 +42,10 @@ ATAPI_CDROM_CAPACITY	EQU 025H	; read CD-ROM capacity
 ATAPI_READ		EQU 028H	; read "user data" of sectors
 ATAPI_READ_SUBCHAN	EQU 042H	; read sub-channel info
 ATAPI_READ_TOC		EQU 043H
+ATAPI_PLAY_AUDIO	EQU 045H
 ATAPI_GET_EVTSTAT_NOTIF	EQU 04AH	; get event status notification
+ATAPI_PAUSE_RESM	EQU 04BH
+ATAPI_STOP_PLAY		EQU 04EH
 ATAPI_MODE_SENSE	EQU 05AH
 ATAPI_READ_CD		EQU 0BEH	; read CD-ROM sector(s)
 
@@ -70,6 +73,13 @@ ATAPI_MEDSTAT_REMOVAL	EQU 3		; media has been removed
 
 ATAPI_PGCODE_CAP_MECHST	EQU 2AH		; capabilities & mechanical status
 ATAPI_MEDTYPE_DOOROPEN	EQU 71H		; no media, the drive door is open!
+
+; values for expected sector type for READ / PLAY CD commands
+SECTYPE_AUDIO		EQU 04H
+SECTYPE_MODE1		EQU 08H
+SECTYPE_MODE2		EQU 0CH
+SECTYPE_MODE2_FORM1	EQU 10H
+SECTYPE_MODE2_FORM2	EQU 14H
 
 ; return code bitfields for DOS driver
 STATUS_ERROR		EQU 8000H
@@ -279,6 +289,22 @@ ATAPI_CAPACITY_DATA	STRUC
 	SECSIZE	DD ?	; BIG-ENDIAN size in bytes (always COOKED_SECTOR_SIZE)
 ATAPI_CAPACITY_DATA	ENDS
 
+ATAPI_PLAY_AUDIO_CMD	STRUC
+	OPCODE	DB ATAPI_PLAY_AUDIO
+		DB 0
+	LBA_BE	DD ?	; BIG-ENDIAN logical block address
+		DB 0
+	LEN_BE	DW ?	; BIG-ENDIAN number of sectors to play
+		DB 3 DUP (0)
+ATAPI_PLAY_AUDIO_CMD	ENDS
+
+ATAPI_PAUSE_RESM_CMD	STRUC
+	OPCODE	DB ATAPI_PAUSE_RESM
+		DB 7 DUP (0)
+	RESUME	DB ?	; 1 for resume, 0 for pause
+		DB 3 DUP (0)
+ATAPI_PAUSE_RESM_CMD	ENDS
+
 ATAPI_READ_CD_CMD	STRUC
 	OPCODE	DB ATAPI_READ_CD
 	SECTYPE	DB ?
@@ -286,7 +312,7 @@ ATAPI_READ_CD_CMD	STRUC
 	LEN_BE	DB 3 DUP (?); BIG-ENDIAN transfer length in sectors
 	FLAGS	DB ?
 	DATASEL	DB ?	; sub-channel data selection
-		DB ?
+		DB 0
 ATAPI_READ_CD_CMD	ENDS
 
 ATAPI_REQUEST_SENSE_CMD	STRUC
@@ -416,6 +442,13 @@ REQ_READL	STRUC
 	ILSKIP	DB ?
 REQ_READL	ENDS
 
+REQ_PLAY	STRUC
+		REQ_HDR <?>
+	AMODE	DB ?
+	SECTOR	DD ?
+	COUNT	DD ?
+REQ_PLAY	ENDS
+
 IOCTL_GETHDR	STRUC
 	CMDCODE	DB 0
 	HDROFF	DW ?
@@ -484,13 +517,20 @@ IOCTL_SCINFO	STRUC
 	COUNT	DD ?
 IOCTL_SCINFO	ENDS
 
-IOCTL_UPC	STRUC
+IOCTL_UPCEAN	STRUC
 	CMDCODE	DB 14
 	CTLADR	DB ?
 	UPCEAN	DB 7 DUP (?)
 	ZERO	DB 0
 	AFRAME	DB ?
-IOCTL_UPC	ENDS
+IOCTL_UPCEAN	ENDS
+
+IOCTL_AUDST	STRUC
+	CMDCODE	DB 15
+	ASTBITS	DW ?	; bit 0 = paused, all others reserved
+	PLAYSEC	DD ?	; sector number for last play, or next resume
+	STOPSEC DD ?	; sector number at which play is expected to stop
+IOCTL_AUDST	ENDS
 
 IOCTL_LOCKDR	STRUC
 	CMDCODE	DB 1
@@ -629,6 +669,8 @@ HIGHV:  CMP     AL,TOT_HIVEC
         MOV     SI,OFFSET VECT2
         JMP     LOWVEC
 
+NREADY:	MOV	AL,ERR_NOT_READY
+	JMP	ERRORX
 UNKCMD: MOV     AL,ERR_UNKNOWN_CMD
 ERRORX: MOV     AH,HIGH (STATUS_ERROR OR STATUS_DONE)
         STC
@@ -640,8 +682,7 @@ EXIT1:  LDS     BX,DWORD PTR CS:[HDROFF]
 	TEST	EDX,EDX		; if no unit, nothing to check
 	JZ	@F
 	CALL	CHKASTAT
-	CMP	CL,AUDSTAT_PLAYING
-	JNE	@F
+	JNC	@F
 	OR	AH,HIGH STATUS_BUSY
 @@:     MOV     DS:[BX.REQ_HDR.STATUS],AX
 	POP	GS
@@ -847,11 +888,11 @@ UPCEAN:	; TODO: test this code
 	MOV	AL,ERR_SECTOR_NOTFOUND
 	JZ	ERRORX
 	; if we have valid data, then the following fields are implicit:
-	MOV	ES:[SI.IOCTL_UPC.CTLADR],SUBCHAN_FORMAT_CATNO
-	MOV	WORD PTR ES:[SI.IOCTL_UPC.ZERO],0
-	LEA	DI,[SI.IOCTL_UPC.UPCEAN]
+	MOV	ES:[SI.IOCTL_UPCEAN.CTLADR],SUBCHAN_FORMAT_CATNO
+	MOV	WORD PTR ES:[SI.IOCTL_UPCEAN.ZERO],0
+	LEA	DI,[SI.IOCTL_UPCEAN.UPCEAN]
 	LEA	SI,[UPCBUF.UPC]
-	MOV	CX,SIZE IOCTL_UPC.UPCEAN
+	MOV	CX,SIZE IOCTL_UPCEAN.UPCEAN
 	CLD
 	; The drive gives us ASCII numbers, so lower nibble of each one is a
 	; binary digit (0-9) and the upper nibble is always 3. MSCDEX wants
@@ -865,7 +906,23 @@ UPCEAN:	; TODO: test this code
 	LOOP	@B
 	JMP	EXIT
 
+AUDST:	CALL	CHKASTAT
+	CMP	CL,AUDSTAT_PAUSED
+	SETE	AL
+	CBW	; AX = 1 if AUDSTAT_PAUSED, 0 otherwise
+	MOV	ES:[SI.IOCTL_AUDST.ASTBITS],AX
+	LEA	DI,[SI.IOCTL_AUDST.PLAYSEC]
+	MOV	SI,DX
+	CLD
+	MOVS	DWORD PTR ES:[DI],CS:[SI]	; move PLAYSEC as DWORD
+	MOVS	WORD PTR ES:[DI],CS:[SI]	; move lower WORD of STOPSEC
+	MOVS	BYTE PTR ES:[DI],CS:[SI]	; move third BYTE of STOPSEC
+	MOV	ES:[DI],AH			; clear upper BYTE of STOPSEC
+	JMP	EXIT
+
 LDEJECT:; at this point, AX is zero for eject, or 0Ah (i.e. non-zero) for load
+	CALL	CHKASTAT
+	JC	NREADY
 	PUSH	AX
         CALL    SETUP
         MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_START_STOP_CMD.OPCODE],ATAPI_START_STOP
@@ -908,8 +965,10 @@ DORESET:CALL    SETUP
         JNZ     ERRORX
 	JMP	EXIT
 
-READL:  CMP     DS:[BX.REQ_READL.AMODE],1
-        JA      UNKCMD
+READL:  CALL	CHKASTAT
+	JC	NREADY
+        CMP     DS:[BX.REQ_READL.AMODE],1
+	JA      UNKCMD
         MOV     EAX,DS:[BX.REQ_READL.SECTOR]
 	JB	@F	; if AMODE was < 1 (i.e. == 0)
 	CALL	REDBOOK2HSG
@@ -979,6 +1038,98 @@ GOOD:   MOV     SI,AX
         DEC     WORD PTR CS:[SECCNT]
         JZ      EXIT
         JMP     READLP
+
+PLAY:   CMP	WORD PTR DS:[BX.REQ_PLAY.COUNT+2],0
+	MOV	AL,ERR_SECTOR_NOTFOUND
+	JNZ	ERRORX	; we only support a WORD #sectors
+	CMP     DS:[BX.REQ_PLAY.AMODE],1
+        JA      UNKCMD
+	MOV     EAX,DS:[BX.REQ_PLAY.SECTOR]
+	MOV	CX,WORD PTR DS:[BX.REQ_PLAY.COUNT]
+	JB	@F	; if AMODE was < 1 (i.e. == 0)
+	CALL	REDBOOK2HSG
+@@:     MOV     CS:[SECTOR],EAX
+	MOV	CS:[SECCNT],CX
+        CALL	SETUP
+        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_PLAY_AUDIO_CMD.OPCODE],ATAPI_PLAY_AUDIO
+        MOV     EAX,CS:[SECTOR]
+	BSWAP	EAX
+        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_PLAY_AUDIO_CMD.LBA_BE],EAX
+        MOV     AX,CS:[SECCNT]
+        MOV     BYTE PTR GS:[CMD_TBL.ACMD][DI.ATAPI_PLAY_AUDIO_CMD.LEN_BE+0],AH
+        MOV     BYTE PTR GS:[CMD_TBL.ACMD][DI.ATAPI_PLAY_AUDIO_CMD.LEN_BE+1],AL
+	XOR	ECX,ECX
+	CALL	REQECX
+	TEST	AL,AL
+	JNZ	BAD
+	; at this point, we know the play request has been accepted by the HW,
+	; so it is safe to update our cached sector pointers
+	MOV	EAX,CS:[SECTOR]
+	MOVZX	ECX,CS:[SECCNT]
+	MOV	SI,DX
+	MOV	DWORD PTR CS:[SI.CACHED_AUDSTAT.PLAYSEC],EAX
+	ADD	EAX,ECX
+	; this will zero out the AUDSTAT byte, which means it will be updated
+	; automatically during the EXIT procedure!
+	MOV	DWORD PTR CS:[SI.CACHED_AUDSTAT.STOPSEC],EAX
+        JMP     EXIT
+
+STOPA:	MOV	AX,(SUBCHAN_FORMAT_CURPOS SHL 8)	; always HSG
+	CALL	RDSUBCH					; also updates ASTAT
+	CALL	CHKASTAT
+	JNC	REALSTOP
+	; audio is playing, so "STOP" in fact means "pause"...
+	MOV	EAX,CS:[CURPBUF.APOS]
+	BSWAP	EAX
+	PUSH	EAX	; save head location to update "next resume sector"
+	; issue the actual pause command
+	CALL	SETUP
+        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_PAUSE_RESM_CMD.OPCODE],ATAPI_PAUSE_RESM
+	; no need to set RESUME to 0 since the packet is already zeroed out
+	XOR	ECX,ECX
+	CALL	REQECX
+	TEST	AL,AL
+	POP	EAX	; get back "next resume sector"
+	JNZ	BAD
+	MOV	SI,DX
+	MOV     DWORD PTR CS:[SI.CACHED_AUDSTAT.PLAYSEC],EAX
+	; zero cached audio status so it will update again on EXIT
+	MOV	CS:[SI.CACHED_AUDSTAT.AUDSTAT],0
+	JMP	EXIT
+
+REALSTOP:
+	; drive is already paused or otherwise not playing audio, so make it
+	; STOP entirely - at this point, CL is the current audio status
+	CMP	CL,AUDSTAT_PAUSED
+	JNE	STOPPED	; no need to send any command
+	CALL	SETUP
+        MOV     BYTE PTR GS:[CMD_TBL.ACMD][DI],ATAPI_STOP_PLAY
+	XOR	ECX,ECX
+	CALL	REQECX
+	TEST	AL,AL
+	JNZ	BAD
+STOPPED:; drive is in "stopped" state, so blank the cached audio status
+	XOR	EAX,EAX
+	MOV	SI,DX
+	MOV	CS:[SI],EAX
+	MOV	CS:[SI+4],EAX
+	JMP	EXIT
+
+RESM:	CALL	CHKASTAT
+	CMP	CL,AUDSTAT_PAUSED
+	JNE	NREADY
+	CALL	SETUP
+        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_PAUSE_RESM_CMD.OPCODE],ATAPI_PAUSE_RESM
+        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_PAUSE_RESM_CMD.RESUME],1
+	XOR	ECX,ECX
+	CALL	REQECX
+	TEST	AL,AL
+	JNZ	BAD
+	MOV	SI,DX
+	; zero cached audio status so it will update again on EXIT
+	; (AL is zero because we know ZF was set by TEST just above)
+	MOV	CS:[SI.CACHED_AUDSTAT.AUDSTAT],AL
+	JMP	EXIT
 
 SETUP:  XOR     AH,AH
         MOV     AL,DS:[BX.REQ_HDR.UNIT]
@@ -1153,6 +1304,8 @@ SETASTAT:
 	RET
 
 CHKASTAT:
+	; returns CX = current audio status (to the best of our knowledge),
+	; CF set if playing, clear otherwise
 	PUSH	SI
 	MOV	SI,DX
 	CMP	CS:[SI.CACHED_AUDSTAT.AUDSTAT],0
@@ -1163,6 +1316,9 @@ CHKASTAT:
 	CALL	RDSUBCH
 	POP	AX
 @@:	MOV	CL,CS:[SI.CACHED_AUDSTAT.AUDSTAT]
+	CMP	CL,AUDSTAT_PLAYING
+	SETE	CH
+	SHR	CH,1
 	POP	SI
 	RET
 
@@ -1255,12 +1411,12 @@ VECTOR  DW      INIT,UNKCMD,UNKCMD,IOCTLI,UNKCMD,UNKCMD,UNKCMD,UNKCMD
 TOT_LOVEC EQU	$ - VECTOR
 
 ; vectors for requests >= 80h (CD-specific command codes)
-VECT2   DW      READL,UNKCMD,EXIT
+VECT2   DW      READL,UNKCMD,EXIT,UNKCMD,PLAY,STOPA,UNKCMD,UNKCMD,RESM
 TOT_HIVEC EQU	$ - VECT2
 
 ; vectors for IOCTL INPUT requests
 IVEC    DW      GETHDR,LOCHEAD,UNKCMD,UNKCMD,UNKCMD,UNKCMD,DEVST,SECSIZ
-        DW      VOLSIZ,MEDIA,ADINFO,ATINFO,QINFO,SCINFO,UPCEAN
+        DW      VOLSIZ,MEDIA,ADINFO,ATINFO,QINFO,SCINFO,UPCEAN,AUDST
 TOT_IVEC EQU	$ - IVEC
 ; vectors for IOCTL OUTPUT requests
 OVEC    DW      LDEJECT,LOCKDR,DORESET,UNKCMD,UNKCMD,LDEJECT
