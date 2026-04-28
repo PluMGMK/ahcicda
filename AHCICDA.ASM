@@ -579,8 +579,9 @@ ENTRY:  CLD
 	MOV     AL,DS:[BX.REQ_HDR.CMDCODE]
         AND     AL,AL
         JZ      NOUNIT
-        MOV     AL,CS:[COUNT]
-        CMP     DS:[BX.REQ_HDR.UNIT],AL
+        MOVZX   EAX,DS:[BX.REQ_HDR.UNIT]
+        CMP     AL,CS:[COUNT]
+	LEA	EDX,ASTAT[EAX*(SIZE CACHED_AUDSTAT)]
         MOV     AL,ERR_UNKNOWN_UNIT
         JNC     ERRORX
 NOUNIT: SUB     AH,AH
@@ -605,9 +606,10 @@ EXIT:   MOV     AX,STATUS_DONE
         CLC
 EXIT1:  LDS     BX,DWORD PTR CS:[HDROFF]
 	; if audio is playing, set busy bit too
-	MOVZX	SI,DS:[BX.REQ_HDR.UNIT]
-	SHL	SI,3
-	CMP	CS:ASTAT[SI].AUDSTAT,AUDSTAT_PLAYING
+	TEST	EDX,EDX		; if no unit, nothing to check
+	JZ	@F
+	MOV	SI,DX
+	CMP	CS:[SI.CACHED_AUDSTAT.AUDSTAT],AUDSTAT_PLAYING
 	JNE	@F
 	OR	AH,HIGH STATUS_BUSY
 @@:     MOV     DS:[BX.REQ_HDR.STATUS],AX
@@ -1026,10 +1028,9 @@ RDSUBCH:; read the current subchannel information from the drive
 	TEST	AL,AL
 	JNZ	@F
 	; now store the audio status
-	MOVZX	SI,DS:[BX.REQ_HDR.UNIT]
-	SHL	SI,3
+	MOV	SI,DX
 	MOV	AL,CS:[CURPBUF.HDR.AUDSTAT]
-	MOV	CS:ASTAT[SI].AUDSTAT,AL
+	MOV	CS:[SI.CACHED_AUDSTAT.AUDSTAT],AL
 	XOR	AL,AL	; report success
 @@:	POP	SI
         RET
@@ -1387,7 +1388,7 @@ GETCT:  LFS     BP,DS:[SI]
         MOV     AH,9
         INT     21H
         XOR     EAX,EAX
-        XOR     EDX,EDX
+	CDQ
 	; here we set the single-sector buffer address to overwrite the INIT
 	; code, having reserved a sector's worth of memory at the beginning.
         MOV     AX,CS
@@ -1395,6 +1396,7 @@ GETCT:  LFS     BP,DS:[SI]
         LEA     DX,SECBUF
         ADD     EAX,EDX
         MOV     DS:[PBUFF],EAX
+	XOR	DX,DX	; indicate no cached audio status
         JMP     EXIT
 
 INACT:  MOV     DX,OFFSET MESS5
@@ -1408,7 +1410,8 @@ NG1:    PUSH    CS
         POP     DS
         MOV     AH,9
         INT     21H
-        MOV     WORD PTR CS:[BASE+4],0
+	XOR	EDX,EDX	; indicate no cached audio status
+        MOV     WORD PTR CS:[BASE+4],DX
         JMP     UNKCMD
 
 MESS    DB      13,10,'AHCI Optical Drive Driver  Version 1.1',13,10
