@@ -584,6 +584,13 @@ ENTRY:  CLD
 	LEA	EDX,ASTAT[EAX*(SIZE CACHED_AUDSTAT)]
         MOV     AL,ERR_UNKNOWN_UNIT
         JNC     ERRORX
+	; if there is a cached audio status that says anything other than
+	; "NONE", then it may need an update (audio may have finished playing):
+	; set it to zero in that case to mark that an update is needed
+	MOV	SI,DX
+	CMP	CS:[SI.CACHED_AUDSTAT.AUDSTAT],AUDSTAT_NONE
+	JE	NOUNIT
+	MOV	CS:[SI.CACHED_AUDSTAT.AUDSTAT],0
 NOUNIT: SUB     AH,AH
 	MOV     AL,DS:[BX.REQ_HDR.CMDCODE]
         ADD     AL,AL
@@ -608,8 +615,8 @@ EXIT1:  LDS     BX,DWORD PTR CS:[HDROFF]
 	; if audio is playing, set busy bit too
 	TEST	EDX,EDX		; if no unit, nothing to check
 	JZ	@F
-	MOV	SI,DX
-	CMP	CS:[SI.CACHED_AUDSTAT.AUDSTAT],AUDSTAT_PLAYING
+	CALL	CHKASTAT
+	CMP	CL,AUDSTAT_PLAYING
 	JNE	@F
 	OR	AH,HIGH STATUS_BUSY
 @@:     MOV     DS:[BX.REQ_HDR.STATUS],AX
@@ -1043,6 +1050,20 @@ STOP:   LEA	AX,[BP.HBA_PRT.CMD]
         LEA	AX,[BP.HBA_PRT.CMD]
         CALL    PUTHBA
         RET
+
+CHKASTAT:
+	PUSH	SI
+	MOV	SI,DX
+	CMP	CS:[SI.CACHED_AUDSTAT.AUDSTAT],0
+	JNZ	@F
+	; update required:
+	PUSH	AX
+	XOR	AX,AX
+	CALL	RDSUBCH
+	POP	AX
+@@:	MOV	CL,CS:[SI.CACHED_AUDSTAT.AUDSTAT]
+	POP	SI
+	RET
 
 REDBOOK2HSG:
 	PUSH	EDX
