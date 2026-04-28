@@ -1824,9 +1824,10 @@ NG1:    PUSH    CS
         MOV     WORD PTR CS:[BASE+4],DI
         JMP     UNKCMD
 
-MESS    DB      13,10,'AHCI Optical Drive Driver  Version 1.1',13,10
-        DB      'Copyright (c) 2018, by Rudolph R. Loew',13,10
-        DB      'All Rights Reserved',13,10,13,10,24H
+MESS    DB      13,10,'AHCI Optical Drive Driver with Audio  Version 2.0',13,10
+        DB      'Original Copyright (c) 2018, by Rudolph R. Loew, RIP',13,10
+        DB      'Source code generously released by his family',13,10
+	DB	'Optimizations & enhancements by PluMGMK, 2026',13,10,13,10,24H
 MESS2   DB      'SYNTAX: DEVICE=AHCICDA.SYS /D:devname /C:#',13,10,13,10,24H
 MESS3   DB      'No AHCI Optical Disk Found',13,10,13,10,24H
 MESS4   DB      '  AHCI Optical Disk(s) Found',13,10,13,10,24H
