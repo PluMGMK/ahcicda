@@ -320,11 +320,10 @@ ATAPI_EVTSTAT_HDR	STRUC
 	LEN	DW ?	; BIG-ENDIAN!
 	CLASS	DB ?	; MSB = NEA
 	CLASSES	DB ?	; supported classes bitfield
-	DATA	DD ?
 ATAPI_EVTSTAT_HDR	ENDS
 
 ATAPI_MEDSTAT_DATA	STRUC
-	; appears at offset DATA of above structure
+	HDR	ATAPI_EVTSTAT_HDR <?>
 	STATUS	DB ?
 	PWRSTAT	DB ?
 	SLOT1	DB ?	; first applicable slot
@@ -724,13 +723,13 @@ MEDIA:
         MOV     ECX,ATAPI_EVTSTAT_MEDSTAT
         CALL    PUTMEM
         LEA	EAX,[EDI.CMD_TBL.ACMD + ATAPI_EVTSTAT_NOTIF_CMD.LLENL]
-        MOV     ECX,SIZE ATAPI_EVTSTAT_HDR
+        MOV     ECX,SIZE ATAPI_MEDSTAT_DATA
         CALL    PUTMEM
         CALL    REQECX
         POP     SI
         AND     AL,AL
         JNZ     MEDCHG
-        MOV     AX,WORD PTR FS:[ATAPI_EVTSTAT_HDR.DATA + ATAPI_MEDSTAT_DATA.STATUS]
+        MOV     AX,WORD PTR FS:[ATAPI_MEDSTAT_DATA.STATUS]
         AND     AL,AL
         JNZ     MEDCHG
         TEST    AH,2
