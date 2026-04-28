@@ -678,16 +678,15 @@ ENTRY:  CLD
         JZ      NOUNIT
         MOVZX   EAX,DS:[BX.REQ_HDR.UNIT]
         CMP     AL,CS:[COUNT]
-	LEA	EDX,ASTAT[EAX*(SIZE CACHED_AUDSTAT)]
+	LEA	EDI,ASTAT[EAX*(SIZE CACHED_AUDSTAT)]
         MOV     AL,ERR_UNKNOWN_UNIT
         JNC     ERRORX
 	; if there is a cached audio status that says anything other than
 	; "NONE", then it may need an update (audio may have finished playing):
 	; set it to zero in that case to mark that an update is needed
-	MOV	SI,DX
-	CMP	CS:[SI.CACHED_AUDSTAT.AUDSTAT],AUDSTAT_NONE
+	CMP	CS:[DI.CACHED_AUDSTAT.AUDSTAT],AUDSTAT_NONE
 	JE	NOUNIT
-	MOV	CS:[SI.CACHED_AUDSTAT.AUDSTAT],0
+	MOV	CS:[DI.CACHED_AUDSTAT.AUDSTAT],0
 NOUNIT: SUB     AH,AH
 	MOV     AL,DS:[BX.REQ_HDR.CMDCODE]
         ADD     AL,AL
@@ -701,6 +700,9 @@ HIGHV:  CMP     AL,TOT_HIVEC
         JNC     UNKCMD
         MOV     SI,OFFSET VECT2
         JMP     LOWVEC
+	; Pointers passed through to command functions:
+	; DS:BX -> request header: needs to stay valid at least until SETUP call
+	; CS:DI -> cached audio status: needs to stay valid right through EXIT
 
 NREADY:	MOV	AL,ERR_NOT_READY
 	JMP	ERRORX
@@ -712,12 +714,14 @@ EXIT:   MOV     AX,STATUS_DONE
         CLC
 EXIT1:  LDS     BX,DWORD PTR CS:[HDROFF]
 	; if audio is playing, set busy bit too
-	TEST	EDX,EDX		; if no unit, nothing to check
+	PUSHF
+	TEST	DI,DI		; if no unit, nothing to check
 	JZ	@F
 	CALL	CHKASTAT
 	JNC	@F
 	OR	AH,HIGH STATUS_BUSY
 @@:     MOV     DS:[BX.REQ_HDR.STATUS],AX
+	POPF
 	POP	GS
 	POP	FS
 	POP     ES
@@ -728,19 +732,23 @@ EXIT1:  LDS     BX,DWORD PTR CS:[HDROFF]
         RETF
 
 IOCTLO: MOV	AH,(TOT_OVEC SHR 1)
-        MOV     DI,OFFSET OVEC
+        MOV     BP,OFFSET OVEC
 	JMP	SHORT IOCTL
 
 IOCTLI: MOV	AH,(TOT_IVEC SHR 1)
-        MOV     DI,OFFSET IVEC
+        MOV     BP,OFFSET IVEC
 IOCTL:  LES     SI,FAR PTR DS:[BX.REQ_IOCTL.ADDRESS]
         MOV     AL,ES:[SI]
         CMP     AL,AH
         JNC     UNKCMD
 	ADD     AL,AL
         SUB     AH,AH
-        ADD     DI,AX
-        JMP     WORD PTR CS:[DI]
+        ADD     BP,AX
+        JMP     WORD PTR CS:[BP]
+	; Pointers passed through to IOCTL functions:
+	; DS:BX -> request header: needs to stay valid at least until SETUP call
+	; CS:DI -> cached audio status: needs to stay valid right through EXIT
+	; ES:SI -> IOCTL request: no particular lifetime constraint
 
 GETHDR: MOV     WORD PTR ES:[SI.IOCTL_GETHDR.HDROFF],OFFSET BASE
         MOV     ES:[SI.IOCTL_GETHDR.HDRSEG],CS
@@ -758,14 +766,12 @@ LOCHEAD:MOVZX	AX,ES:[SI.IOCTL_LOCHEAD.AMODE]
 	MOV     ES:[SI.IOCTL_LOCHEAD.HEADLOC],EAX
 	JMP	EXIT
 
-DEVST:  PUSH	SI
-        CALL    SETUP
-        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_MODE_SENSE_CMD.OPCODE],ATAPI_MODE_SENSE
-        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_MODE_SENSE_CMD.PGCODE],ATAPI_PGCODE_CAP_MECHST
+DEVST:  CALL    SETUP
+        MOV     GS:[CMD_TBL.HDR.ACMD][ATAPI_MODE_SENSE_CMD.OPCODE],ATAPI_MODE_SENSE
+        MOV     GS:[CMD_TBL.HDR.ACMD][ATAPI_MODE_SENSE_CMD.PGCODE],ATAPI_PGCODE_CAP_MECHST
         MOV     ECX,SIZE ATAPI_CAP_MECHSTAT_RET
-        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_MODE_SENSE_CMD.ALLOCLL],CL
+        MOV     GS:[CMD_TBL.HDR.ACMD][ATAPI_MODE_SENSE_CMD.ALLOCLL],CL
         CALL    REQECX
-        POP     SI
 	MOV	EAX,REDBOOK	; we always support RedBook addressing, in code
 	CMP	CS:[MECHBUF.HDR.MEDTYPE],ATAPI_MEDTYPE_DOOROPEN
 	JNE	@F
@@ -794,12 +800,10 @@ SECSIZ: LEA     BX,OFFSET SECTAB
         MOV     WORD PTR ES:[SI.IOCTL_SECSIZ.SECSIZE],AX
 	JMP     EXIT
 
-VOLSIZ: PUSH	SI
-	CALL    SETUP
-        MOV     GS:[DI.CMD_TBL.HDR.ACMD],ATAPI_CDROM_CAPACITY
+VOLSIZ: CALL    SETUP
+        MOV     GS:[CMD_TBL.HDR.ACMD],ATAPI_CDROM_CAPACITY
 	MOV	ECX,SIZE ATAPI_CAPACITY_DATA
         CALL    REQECX
-	POP	SI
         AND     AL,AL
         JNZ     BAD
 	MOV	EAX,CS:[CAPBUF.NUMSEC]
@@ -808,15 +812,13 @@ VOLSIZ: PUSH	SI
 	JMP	EXIT
 
 MEDIA:
-        PUSH    SI
         CALL    SETUP
-        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_EVTSTAT_NOTIF_CMD.OPCODE],ATAPI_GET_EVTSTAT_NOTIF
-        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_EVTSTAT_NOTIF_CMD.I_LUN],IMMED
-        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_EVTSTAT_NOTIF_CMD.CLREQ],ATAPI_EVTSTAT_MEDSTAT
+        MOV     GS:[CMD_TBL.HDR.ACMD][ATAPI_EVTSTAT_NOTIF_CMD.OPCODE],ATAPI_GET_EVTSTAT_NOTIF
+        MOV     GS:[CMD_TBL.HDR.ACMD][ATAPI_EVTSTAT_NOTIF_CMD.I_LUN],IMMED
+        MOV     GS:[CMD_TBL.HDR.ACMD][ATAPI_EVTSTAT_NOTIF_CMD.CLREQ],ATAPI_EVTSTAT_MEDSTAT
         MOV     ECX,SIZE ATAPI_MEDSTAT_DATA
-        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_EVTSTAT_NOTIF_CMD.LLENL],CL
+        MOV     GS:[CMD_TBL.HDR.ACMD][ATAPI_EVTSTAT_NOTIF_CMD.LLENL],CL
         CALL    REQECX
-        POP     SI
         AND     AL,AL
         JNZ     MEDCHG
         MOV     AX,WORD PTR CS:[STATBUF.STATUS]
@@ -827,9 +829,7 @@ MEDIA:
         MOV     BYTE PTR ES:[SI.IOCTL_MEDIA.MEDBYTE],1	; media not changed
         JMP     MEDEND
 MEDCHG: MOV     BYTE PTR ES:[SI.IOCTL_MEDIA.MEDBYTE],0	; don't know if changed
-MEDEND: PUSH    SI
-        CALL    REQSEN
-        POP     SI
+MEDEND: CALL    REQSEN
         MOV     AL,CS:[SENSBUF.SKEY_IL]
         AND     AL,SKEY_FD
         JZ      EXIT
@@ -838,10 +838,8 @@ MEDEND: PUSH    SI
         JZ      MEDEND
         JMP     EXIT
 
-ADINFO:	PUSH	SI
-	MOV	AL,TNO_LEADOUT
+ADINFO:	MOV	AL,TNO_LEADOUT
 	CALL	RDTOC
-	POP	SI
         AND     AL,AL
         JNZ     BAD
 	; LTNO & HTNO form a single word together, byte order is correct
@@ -852,10 +850,8 @@ ADINFO:	PUSH	SI
 	MOV	ES:[SI.IOCTL_ADINFO.LEADOUT],EAX
 	JMP	EXIT
 
-ATINFO:	PUSH	SI
-	MOV	AL,ES:[SI.IOCTL_ATINFO.TNO]
+ATINFO:	MOV	AL,ES:[SI.IOCTL_ATINFO.TNO]
 	CALL	RDTOC
-	POP	SI
         AND     AL,AL
         JNZ     BAD
 	MOV	AL,CS:[TOCBUF.TRACKS.CTLADR]
@@ -923,6 +919,7 @@ UPCEAN:	; TODO: test this code
 	; if we have valid data, then the following fields are implicit:
 	MOV	ES:[SI.IOCTL_UPCEAN.CTLADR],SUBCHAN_FORMAT_CATNO
 	MOV	WORD PTR ES:[SI.IOCTL_UPCEAN.ZERO],0
+	MOV	DX,DI				; stash audio status ptr...
 	LEA	DI,[SI.IOCTL_UPCEAN.UPCEAN]
 	LEA	SI,[UPCBUF.UPC]
 	MOV	CX,SIZE IOCTL_UPCEAN.UPCEAN
@@ -936,6 +933,7 @@ UPCEAN:	; TODO: test this code
 	OR	AL,AH	; pack 'em together
 	STOSB
 	LOOP	@B
+	MOV	DI,DX
 	JMP	EXIT
 
 AUDST:	CALL	CHKASTAT
@@ -943,12 +941,14 @@ AUDST:	CALL	CHKASTAT
 	SETE	AL
 	CBW	; AX = 1 if AUDSTAT_PAUSED, 0 otherwise
 	MOV	ES:[SI.IOCTL_AUDST.ASTBITS],AX
+	MOV	DX,DI				; stash audio status ptr...
 	LEA	DI,[SI.IOCTL_AUDST.PLAYSEC]
-	MOV	SI,DX
+	MOV	SI,DI
 	MOVS	DWORD PTR ES:[DI],CS:[SI]	; move PLAYSEC as DWORD
 	MOVS	WORD PTR ES:[DI],CS:[SI]	; move lower WORD of STOPSEC
 	MOVS	BYTE PTR ES:[DI],CS:[SI]	; move third BYTE of STOPSEC
 	MOV	ES:[DI],AH			; clear upper BYTE of STOPSEC
+	MOV	DI,DX
 	JMP	EXIT
 
 LDEJECT:; at this point, AX is zero for eject, or 0Ah (i.e. non-zero) for load
@@ -956,14 +956,14 @@ LDEJECT:; at this point, AX is zero for eject, or 0Ah (i.e. non-zero) for load
 	JC	NREADY
 	PUSH	AX
         CALL    SETUP
-        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_START_STOP_CMD.OPCODE],ATAPI_START_STOP
-        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_START_STOP_CMD.IMMED],IMMED
+        MOV     GS:[CMD_TBL.HDR.ACMD][ATAPI_START_STOP_CMD.OPCODE],ATAPI_START_STOP
+        MOV     GS:[CMD_TBL.HDR.ACMD][ATAPI_START_STOP_CMD.IMMED],IMMED
         MOV     ECX,LOEJ
 	POP	AX
 	TEST	AX,AX
 	JZ	@F
 	OR	CL,ST_STOP			; load iff cmd is non-zero
-@@:     MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_START_STOP_CMD.S_LOEJ],ECX
+@@:     MOV     GS:[ATAPI_START_STOP_CMD.S_LOEJ][CMD_TBL.HDR.ACMD],ECX
         MOV     CL,0
         CALL    REQECX
         AND     AL,AL
@@ -975,9 +975,9 @@ LOCKDR:	MOVZX	AX,ES:[SI.IOCTL_LOCKDR.DOLOCK]
 	JA	UNKCMD
 	PUSH	AX
         CALL    SETUP
-        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_PREVENT_CMD.OPCODE],ATAPI_PREVENT_REMOVAL
+        MOV     GS:[CMD_TBL.HDR.ACMD][ATAPI_PREVENT_CMD.OPCODE],ATAPI_PREVENT_REMOVAL
 	; get lock/unlock from stack
-        POP     WORD PTR GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_PREVENT_CMD.PREVENT]
+        POP     WORD PTR GS:[CMD_TBL.HDR.ACMD][ATAPI_PREVENT_CMD.PREVENT]
         XOR     ECX,ECX
         CALL    REQECX
         AND     AL,AL
@@ -987,10 +987,10 @@ LOCKDR:	MOVZX	AX,ES:[SI.IOCTL_LOCKDR.DOLOCK]
 DORESET:CALL    SETUP
 	; we're not sending an ATAPI packet,
 	; nor are we receiving data (via PRDTs)
-        MOV     DWORD PTR FS:[SI.CMD_HDR.CFL_AWP],FIS_SIZE_REG_H2D AND CFL_FLD
+        MOV     DWORD PTR FS:[CMD_HDR.CFL_AWP],FIS_SIZE_REG_H2D AND CFL_FLD
 	; we're sending a SOFTRESET command, which is not a DMA command
 	; so use WORD PTR to zero out FEAT_L
-	MOV	WORD PTR GS:[DI.CMD_TBL.HDR.CFIS.COMMAND],ATA_SOFTRESET_CMD
+	MOV	WORD PTR GS:[CMD_TBL.HDR.CFIS.COMMAND],ATA_SOFTRESET_CMD
         CALL    DOIT
         AND     AL,AL	; will be either zero (i.e. success) or ERROR_GENERAL
         JNZ     ERRORX
@@ -1024,21 +1024,17 @@ READSU: ; here AL = 0 for cooked, 1 for raw, 2 for subchan
 	; NOTE: at this point, the ES:SI IOCTL pointer, if it exists (only for
 	; "read subchannel"), will no longer be used, so we don't have to do
 	; any PUSH ES when we're using it for VDS stuff
-	PUSH	AX
 	MOV	AX,40H	; BIOS Data Area
 	MOV	ES,AX
 	MOV	AL,BYTE PTR ES:[7BH]
 	BT	AX,5	; bit indicating VDS support
-	POP	AX
 	JC	@F
 	; redirect the PRDT to the linear destination address
 	MOVZX	EAX,WORD PTR CS:[XFERAD+0]
-	PUSH	EDX
 	MOVZX	EDX,WORD PTR CS:[XFERAD+2]
 	SHL	EDX,4
 	ADD	EAX,EDX
-	POP	EDX
-        MOV     DWORD PTR GS:[DI.CMD_TBL.PRDT.DBA],EAX
+        MOV     DWORD PTR GS:[CMD_TBL.PRDT.DBA],EAX
 	CALL	REQECX
 	TEST	AL,AL
 	JNZ	BAD
@@ -1052,28 +1048,24 @@ READSU: ; here AL = 0 for cooked, 1 for raw, 2 for subchan
 	MOV	CS:[EDDS.RSEG],ECX
 	MOV	CS:[EDDS.NAVAIL],PRDT_SIZE
 	PUSH	DI
-	PUSH	AX
-	PUSH	DX
 	MOV	AX,CS
 	MOV	ES,AX
 	LEA	DI,OFFSET EDDS
 	XOR	DX,DX
 	MOV	AX,8105H	; VDS - SCATTER/GATHER LOCK REGION
 	INT	4BH
-	POP	DX
-	POP	AX
 	POP	DI
 	; if it failed, we need to fall back to the looping algorithm below
 	; (the read packet will be recreated from scratch, which is fine)
+	MOV	AX,SI
 	JC	READLP
 	MOV	AX,GS
 	MOV	ES,AX
 	MOV	CX,CS:[EDDS.NUSED]
-	MOV	FS:[SI.CMD_HDR.PRDTL],CX
-	PUSH	SI
+	MOV	FS:[CMD_HDR.PRDTL],CX
 	PUSH	DI
 	LEA	SI,[EDDS.REGIONS]
-	LEA	DI,[DI.CMD_TBL.PRDT]
+	MOV	DI,CMD_TBL.PRDT
 @@:	MOVS	DWORD PTR ES:[DI.PRDT_ENTRY.DBA],CS:[SI.EDDS_ENTRY.RADDX]
 	XOR	EAX,EAX
 	STOSD	; zero upper DWORD of DBA
@@ -1087,29 +1079,24 @@ READSU: ; here AL = 0 for cooked, 1 for raw, 2 for subchan
 	LOOP	@B
 	; set interrupt flag on the last entry
         OR      ES:[DI.PRDT_ENTRY.DBC_I-(SIZE PRDT_ENTRY)],DBC_INT
-	POP	DI
-	POP	SI
 	CALL	DOIT
 	TEST	AL,AL
 	PUSHF
-	PUSH	DX
 	MOV	AX,CS
 	MOV	ES,AX
 	LEA	DI,OFFSET EDDS
 	XOR	DX,DX
 	MOV	AX,8106H	; VDS - SCATTER/GATHER UNLOCK REGION
 	INT	4BH
-	POP	DX
 	POPF
+	POP	DI
 	JNZ	BAD
 	JMP	EXIT
 
 READLP: MOV	CX,1	; one sector at a time!
 	CALL	MKRDPKT
-	PUSH	AX
         CALL    REQECX
         AND     AL,AL
-	POP	AX
         JZ      GOOD
 BAD:    CALL    REQSEN
         AND     AL,AL	; will be either zero (i.e. success) or ERROR_GENERAL
@@ -1122,10 +1109,10 @@ BAD:    CALL    REQSEN
         XLAT
         JMP     ERRORX
 
-GOOD:   MOV     SI,AX
-	MOVZX	AX,CS:SECTAB[SI]
+GOOD:   MOVZX	AX,CS:SECTAB[SI]
         MOV     CX,AX
 	SHL	CX,2				; paras to DWORDs
+	MOV	DX,DI				; stash audio status ptr...
         LES     DI,CS:[XFERAD]
         ADD     WORD PTR CS:[XFERAD+2],AX	; ready for next sector
 	MOV	AX,SI
@@ -1133,36 +1120,37 @@ GOOD:   MOV     SI,AX
         REP     MOVS DWORD PTR ES:[DI],CS:[SI]
         INC     DWORD PTR CS:[SECTOR]
         DEC     WORD PTR CS:[SECCNT]
+	MOV	DI,DX
         JZ      EXIT
         JMP     READLP
 
 MKRDPKT:; set up a "read" packet and determine the number of bytes to be read
-	; here AL = 0 for cooked, 1 for raw, 2 for subchan
-	; CX = number of sectors to read
-	; RETURNS: ECX = number of bytes that will be read if command is exec'ed
-	PUSH	AX
+	; ENTRY:
+	; * AL = 0 for cooked, 1 for raw, 2 for subchan
+	; * CX = number of sectors to read
+	; RETURNS:
+	; * ECX = number of bytes that will be read if command is exec'ed
+	; * SI = zero-extended AL from entry
+        MOVZX   SI,AL
 	PUSH	CX
 	CALL    SETUP
 	POP	CX
-	POP	AX
-	PUSH	SI
-        MOVZX   SI,AL
 	MOV	AL,CS:CMDTAB[SI]
-        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_READ_CMD.OPCODE],AL
+        MOV     GS:[CMD_TBL.HDR.ACMD][ATAPI_READ_CMD.OPCODE],AL
         MOV     EAX,CS:[SECTOR]
 	BSWAP	EAX
-        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_READ_CMD.LBA_BE],EAX
-        MOV     BYTE PTR GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_READ_CMD.LEN_BE+0],CH
-        MOV     BYTE PTR GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_READ_CMD.LEN_BE+1],CL
+        MOV     GS:[ATAPI_READ_CMD.LBA_BE][CMD_TBL.HDR.ACMD],EAX
+        MOV     BYTE PTR GS:[CMD_TBL.HDR.ACMD][ATAPI_READ_CMD.LEN_BE+0],CH
+        MOV     BYTE PTR GS:[CMD_TBL.HDR.ACMD][ATAPI_READ_CMD.LEN_BE+1],CL
 	CMP	SI,1	; raw read?
 	JB	FLSET	; cooked --> no extra info
 	JA	SCHONLY
 	; for raw read, include absolutely everything:
-	MOV	GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_READ_CD_CMD.FLAGS],RD_SYNC OR RD_HDR OR RD_SHDR OR RD_USER OR RD_EDCC
+	MOV	GS:[CMD_TBL.HDR.ACMD][ATAPI_READ_CD_CMD.FLAGS],RD_SYNC OR RD_HDR OR RD_SHDR OR RD_USER OR RD_EDCC
 	JMP	FLSET
 SCHONLY:; select R-W subchannel data only, leave FLAGS zero so no other data
 	; gets transferred
-	MOV	GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_READ_CD_CMD.DATASEL],4
+	MOV	GS:[CMD_TBL.HDR.ACMD][ATAPI_READ_CD_CMD.DATASEL],4
 FLSET:  MOVZX	AX,CS:SECTAB[SI]
 	SHL	AX,4	; paras to bytes
 	XCHG	CX,DX
@@ -1170,8 +1158,6 @@ FLSET:  MOVZX	AX,CS:SECTAB[SI]
 	XCHG	CX,DX	; now it's CX:AX
 	SHL	ECX,10H	; now it's ECX(upper):AX
 	MOV	CX,AX	; now it's ECX
-	MOV	AX,SI
-	POP	SI
 	RET
 
 SEEKL:  CALL	CHKASTAT
@@ -1186,10 +1172,10 @@ SEEKL:  CALL	CHKASTAT
         CMP     DS:[BX.REQ_READL.RDMODE],1
         JA      UNKCMD
 DOSEEK: CALL	SETUP
-        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_SEEK_CMD.OPCODE],ATAPI_SEEK
+        MOV     GS:[CMD_TBL.HDR.ACMD][ATAPI_SEEK_CMD.OPCODE],ATAPI_SEEK
         MOV     EAX,CS:[SECTOR]
 	BSWAP	EAX
-        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_SEEK_CMD.LBA_BE],EAX
+        MOV     GS:[ATAPI_SEEK_CMD.LBA_BE][CMD_TBL.HDR.ACMD],EAX
 	XOR	ECX,ECX
 	CALL	REQECX
 	TEST	AL,AL
@@ -1208,13 +1194,13 @@ PLAY:   CMP	WORD PTR DS:[BX.REQ_PLAY.COUNT+2],0
 @@:     MOV     CS:[SECTOR],EAX
 	MOV	CS:[SECCNT],CX
         CALL	SETUP
-        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_PLAY_AUDIO_CMD.OPCODE],ATAPI_PLAY_AUDIO
+        MOV     GS:[CMD_TBL.HDR.ACMD][ATAPI_PLAY_AUDIO_CMD.OPCODE],ATAPI_PLAY_AUDIO
         MOV     EAX,CS:[SECTOR]
 	BSWAP	EAX
-        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_PLAY_AUDIO_CMD.LBA_BE],EAX
+        MOV     GS:[ATAPI_PLAY_AUDIO_CMD.LBA_BE][CMD_TBL.HDR.ACMD],EAX
         MOV     AX,CS:[SECCNT]
-        MOV     BYTE PTR GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_PLAY_AUDIO_CMD.LEN_BE+0],AH
-        MOV     BYTE PTR GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_PLAY_AUDIO_CMD.LEN_BE+1],AL
+        MOV     BYTE PTR GS:[CMD_TBL.HDR.ACMD][ATAPI_PLAY_AUDIO_CMD.LEN_BE+0],AH
+        MOV     BYTE PTR GS:[CMD_TBL.HDR.ACMD][ATAPI_PLAY_AUDIO_CMD.LEN_BE+1],AL
 	XOR	ECX,ECX
 	CALL	REQECX
 	TEST	AL,AL
@@ -1223,12 +1209,11 @@ PLAY:   CMP	WORD PTR DS:[BX.REQ_PLAY.COUNT+2],0
 	; so it is safe to update our cached sector pointers
 	MOV	EAX,CS:[SECTOR]
 	MOVZX	ECX,CS:[SECCNT]
-	MOV	SI,DX
-	MOV	DWORD PTR CS:[SI.CACHED_AUDSTAT.PLAYSEC],EAX
+	MOV	DWORD PTR CS:[DI.CACHED_AUDSTAT.PLAYSEC],EAX
 	ADD	EAX,ECX
 	; this will zero out the AUDSTAT byte, which means it will be updated
 	; automatically during the EXIT procedure!
-	MOV	DWORD PTR CS:[SI.CACHED_AUDSTAT.STOPSEC],EAX
+	MOV	DWORD PTR CS:[DI.CACHED_AUDSTAT.STOPSEC],EAX
         JMP     EXIT
 
 STOPA:	MOV	AX,(SUBCHAN_FORMAT_CURPOS SHL 8)	; always HSG
@@ -1241,17 +1226,16 @@ STOPA:	MOV	AX,(SUBCHAN_FORMAT_CURPOS SHL 8)	; always HSG
 	PUSH	EAX	; save head location to update "next resume sector"
 	; issue the actual pause command
 	CALL	SETUP
-        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_PAUSE_RESM_CMD.OPCODE],ATAPI_PAUSE_RESM
+        MOV     GS:[CMD_TBL.HDR.ACMD][ATAPI_PAUSE_RESM_CMD.OPCODE],ATAPI_PAUSE_RESM
 	; no need to set RESUME to 0 since the packet is already zeroed out
 	XOR	ECX,ECX
 	CALL	REQECX
 	TEST	AL,AL
 	POP	EAX	; get back "next resume sector"
 	JNZ	BAD
-	MOV	SI,DX
-	MOV     DWORD PTR CS:[SI.CACHED_AUDSTAT.PLAYSEC],EAX
+	MOV     DWORD PTR CS:[DI.CACHED_AUDSTAT.PLAYSEC],EAX
 	; zero cached audio status so it will update again on EXIT
-	MOV	CS:[SI.CACHED_AUDSTAT.AUDSTAT],0
+	MOV	CS:[DI.CACHED_AUDSTAT.AUDSTAT],0
 	JMP	EXIT
 
 REALSTOP:
@@ -1260,70 +1244,68 @@ REALSTOP:
 	CMP	CL,AUDSTAT_PAUSED
 	JNE	STOPPED	; no need to send any command
 	CALL	SETUP
-        MOV     BYTE PTR GS:[CMD_TBL.HDR.ACMD][DI],ATAPI_STOP_PLAY
+        MOV     BYTE PTR GS:[CMD_TBL.HDR.ACMD],ATAPI_STOP_PLAY
 	XOR	ECX,ECX
 	CALL	REQECX
 	TEST	AL,AL
 	JNZ	BAD
 STOPPED:; drive is in "stopped" state, so blank the cached audio status
 	XOR	EAX,EAX
-	MOV	SI,DX
-	MOV	CS:[SI],EAX
-	MOV	CS:[SI+4],EAX
+	MOV	CS:[DI],EAX
+	MOV	CS:[DI+4],EAX
 	JMP	EXIT
 
 RESM:	CALL	CHKASTAT
 	CMP	CL,AUDSTAT_PAUSED
 	JNE	NREADY
 	CALL	SETUP
-        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_PAUSE_RESM_CMD.OPCODE],ATAPI_PAUSE_RESM
-        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_PAUSE_RESM_CMD.RESUME],1
+        MOV     GS:[CMD_TBL.HDR.ACMD][ATAPI_PAUSE_RESM_CMD.OPCODE],ATAPI_PAUSE_RESM
+        MOV     GS:[CMD_TBL.HDR.ACMD][ATAPI_PAUSE_RESM_CMD.RESUME],1
 	XOR	ECX,ECX
 	CALL	REQECX
 	TEST	AL,AL
 	JNZ	BAD
-	MOV	SI,DX
 	; zero cached audio status so it will update again on EXIT
 	; (AL is zero because we know ZF was set by TEST just above)
-	MOV	CS:[SI.CACHED_AUDSTAT.AUDSTAT],AL
+	MOV	CS:[DI.CACHED_AUDSTAT.AUDSTAT],AL
 	JMP	EXIT
 
-SETUP:  XOR     AH,AH
+SETUP:  ; requires valid DS:BX pointer
+	; returns the following pointers:
+	; HBAregs:BP -> port for current unit
+	; FS:0 -> Command List
+	; GS:0 -> Command Table
+	; These MUST remain valid until REQECX / DOIT call
+	XOR     AH,AH
         MOV     AL,DS:[BX.REQ_HDR.UNIT]
         ADD     AL,AL
-        MOV     BP,OFFSET PORT
-        ADD     BP,AX
-        MOV     BP,CS:[BP]
-        ADD     AL,AL
-        MOV     SI,OFFSET ACL
-        MOV     DI,OFFSET ACT
-        ADD     SI,AX
-        ADD     DI,AX
-        LFS     SI,CS:[SI]
-        LGS     DI,CS:[DI]
+        MOV     BP,AX
+        MOV     FS,CS:ACL[BP]
+        MOV     GS,CS:ACT[BP]
+        MOV     BP,CS:PORT[BP]
         XOR     EAX,EAX
 	; WORD PTR to zero out RBC_PRT
-	MOV	WORD PTR FS:[SI.CMD_HDR.CFL_AWP],ISATAPI OR (FIS_SIZE_REG_H2D AND CFL_FLD)
-	MOV	FS:[SI.CMD_HDR.PRDTL],1
-        MOV     FS:[SI.CMD_HDR.PRDBC],EAX
-        MOV     GS:[DI.CMD_TBL.HDR.CFIS.FISTYPE],FIS_TYPE_REG_H2D
-        MOV     GS:[DI.CMD_TBL.HDR.CFIS.PMP_C],CMDBIT
-	MOV	GS:[DI.CMD_TBL.HDR.CFIS.COMMAND],ATA_PACKET_CMD
-	MOV	GS:[DI.CMD_TBL.HDR.CFIS.FEAT_L],ATA_FEATURE_DMA
+	MOV	WORD PTR FS:[CMD_HDR.CFL_AWP],ISATAPI OR (FIS_SIZE_REG_H2D AND CFL_FLD)
+	MOV	FS:[CMD_HDR.PRDTL],1
+        MOV     FS:[CMD_HDR.PRDBC],EAX
+        MOV     GS:[CMD_TBL.HDR.CFIS.FISTYPE],FIS_TYPE_REG_H2D
+        MOV     GS:[CMD_TBL.HDR.CFIS.PMP_C],CMDBIT
+	MOV	GS:[CMD_TBL.HDR.CFIS.COMMAND],ATA_PACKET_CMD
+	MOV	GS:[CMD_TBL.HDR.CFIS.FEAT_L],ATA_FEATURE_DMA
 	; clear device reg, set LBA[23:0] to 0FFFF00H
-        MOV     GS:[DI.CMD_TBL.HDR.CFIS.LBAL_DV],0FFFF00H
-        MOV     GS:[DI.CMD_TBL.HDR.CFIS.LBAH_FH],EAX
+        MOV     GS:[CMD_TBL.HDR.CFIS.LBAL_DV],0FFFF00H
+        MOV     GS:[CMD_TBL.HDR.CFIS.LBAH_FH],EAX
 	; DWORD PTR to zero out ICC and CONTROL
-        MOV     DWORD PTR GS:[DI.CMD_TBL.HDR.CFIS.COUNT],1
+        MOV     DWORD PTR GS:[CMD_TBL.HDR.CFIS.COUNT],1
         MOV     ECX,CS:[PBUFF]
-        MOV     DWORD PTR GS:[DI.CMD_TBL.PRDT.DBA],ECX
-        MOV     DWORD PTR GS:[DI.CMD_TBL.PRDT.DBA+4],EAX
-        MOV     DWORD PTR GS:[DI.CMD_TBL.PRDT.RSV0],EAX
+        MOV     DWORD PTR GS:[CMD_TBL.PRDT.DBA],ECX
+        MOV     DWORD PTR GS:[CMD_TBL.PRDT.DBA+4],EAX
+        MOV     DWORD PTR GS:[CMD_TBL.PRDT.RSV0],EAX
 	; zero out the ATAPI command so caller can fill it in...
-        MOV     DWORD PTR GS:[DI.CMD_TBL.HDR.ACMD],EAX
-        MOV     DWORD PTR GS:[DI.CMD_TBL.HDR.ACMD+4],EAX
-        MOV     DWORD PTR GS:[DI.CMD_TBL.HDR.ACMD+8],EAX
-        MOV     DWORD PTR GS:[DI.CMD_TBL.HDR.ACMD+12],EAX
+        MOV     DWORD PTR GS:[CMD_TBL.HDR.ACMD],EAX
+        MOV     DWORD PTR GS:[CMD_TBL.HDR.ACMD+4],EAX
+        MOV     DWORD PTR GS:[CMD_TBL.HDR.ACMD+8],EAX
+        MOV     DWORD PTR GS:[CMD_TBL.HDR.ACMD+12],EAX
         MOV     ECX,EAX
         LEA	AX,[BP.HBA_PRT.IE]
         CALL    PUTHBA
@@ -1348,9 +1330,9 @@ WAITST: LEA	AX,[BP.HBA_PRT.CMD]
         RET
 
 REQSEN: CALL    SETUP
-        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_REQUEST_SENSE_CMD.OPCODE],ATAPI_REQUEST_SENSE
+        MOV     GS:[CMD_TBL.HDR.ACMD][ATAPI_REQUEST_SENSE_CMD.OPCODE],ATAPI_REQUEST_SENSE
 	MOV	ECX,SIZE ATAPI_REQSEN_DATA
-        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_REQUEST_SENSE_CMD.ALLOCL],CL
+        MOV     GS:[CMD_TBL.HDR.ACMD][ATAPI_REQUEST_SENSE_CMD.ALLOCL],CL
 	CALL	REQECX
 	TEST	AL,AL
 	JNZ	PROCER
@@ -1370,15 +1352,15 @@ RDTOC:	; read an entry from the CD Table of Contents, in MSF format
 	PUSH	AX
 	CALL	SETUP
         POP	AX
-        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_READ_TOC_CMD.OPCODE],ATAPI_READ_TOC
-        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_READ_TOC_CMD.MSF],ATAPI_SUBCHAN_MSF
-        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_READ_TOC_CMD.TNO],AL
+        MOV     GS:[CMD_TBL.HDR.ACMD][ATAPI_READ_TOC_CMD.OPCODE],ATAPI_READ_TOC
+        MOV     GS:[CMD_TBL.HDR.ACMD][ATAPI_READ_TOC_CMD.MSF],ATAPI_SUBCHAN_MSF
+        MOV     GS:[CMD_TBL.HDR.ACMD][ATAPI_READ_TOC_CMD.TNO],AL
         MOV     ECX,SIZE ATAPI_TOC_DATA
-        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_READ_TOC_CMD.ALLOCLL],CL
+        MOV     GS:[CMD_TBL.HDR.ACMD][ATAPI_READ_TOC_CMD.ALLOCLL],CL
 REQECX: ; here ECX = number of bytes needed
 	DEC	ECX			; # bytes - 1
         OR      ECX,DBC_INT		; set interrupt flag
-        MOV	GS:[DI.CMD_TBL.PRDT.DBC_I],ECX
+        MOV	GS:[CMD_TBL.PRDT.DBC_I],ECX
 DOIT:   LEA	AX,[BP.HBA_PRT.CI]
         MOV     ECX,1
         CALL    PUTHBA
@@ -1416,15 +1398,15 @@ RDSUBCH:; read the current subchannel information from the drive
         CALL    SETUP
 	POP	AX
 	POP	ECX
-        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_READ_SUBCHAN_CMD.OPCODE],ATAPI_READ_SUBCHAN
+        MOV     GS:[CMD_TBL.HDR.ACMD][ATAPI_READ_SUBCHAN_CMD.OPCODE],ATAPI_READ_SUBCHAN
 	; convert a "1" to an "MSF"
 	SHL	AL,ATAPI_SUBCHAN_MSF_BIT
-        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_READ_SUBCHAN_CMD.MSF],AL
-        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_READ_SUBCHAN_CMD.FORMAT],AH
+        MOV     GS:[CMD_TBL.HDR.ACMD][ATAPI_READ_SUBCHAN_CMD.MSF],AL
+        MOV     GS:[CMD_TBL.HDR.ACMD][ATAPI_READ_SUBCHAN_CMD.FORMAT],AH
 	TEST	AH,AH
 	JZ	@F
-        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_READ_SUBCHAN_CMD.SUBQ],ATAPI_SUBCHAN_SUBQ
-@@:     MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_READ_SUBCHAN_CMD.ALLOCLL],CL
+        MOV     GS:[CMD_TBL.HDR.ACMD][ATAPI_READ_SUBCHAN_CMD.SUBQ],ATAPI_SUBCHAN_SUBQ
+@@:     MOV     GS:[CMD_TBL.HDR.ACMD][ATAPI_READ_SUBCHAN_CMD.ALLOCLL],CL
         CALL    REQECX
 	TEST	AL,AL
 	JNZ	@F
@@ -1446,37 +1428,31 @@ STOP:   LEA	AX,[BP.HBA_PRT.CMD]
 
 SETASTAT:
 	; set the current cached audio status according to AL
-	PUSH	SI
-	MOV	SI,DX
 	CMP	AL,AUDSTAT_FINISHED
 	JB	@F
 	; audio finished or otherwise not playing / paused - clear sectors
 	PUSH	EAX
 	XOR	EAX,EAX
-	MOV	DWORD PTR CS:[SI.CACHED_AUDSTAT.PLAYSEC],EAX
-	MOV	DWORD PTR CS:[SI.CACHED_AUDSTAT.STOPSEC],EAX
+	MOV	DWORD PTR CS:[DI.CACHED_AUDSTAT.PLAYSEC],EAX
+	MOV	DWORD PTR CS:[DI.CACHED_AUDSTAT.STOPSEC],EAX
 	POP	EAX
-@@:	MOV	CS:[SI.CACHED_AUDSTAT.AUDSTAT],AL
-	POP	SI
+@@:	MOV	CS:[DI.CACHED_AUDSTAT.AUDSTAT],AL
 	RET
 
 CHKASTAT:
 	; returns CX = current audio status (to the best of our knowledge),
 	; CF set if playing, clear otherwise
-	PUSH	SI
-	MOV	SI,DX
-	CMP	CS:[SI.CACHED_AUDSTAT.AUDSTAT],0
+	CMP	CS:[DI.CACHED_AUDSTAT.AUDSTAT],0
 	JNZ	@F
 	; update required:
 	PUSH	AX
 	XOR	AX,AX
 	CALL	RDSUBCH
 	POP	AX
-@@:	MOV	CL,CS:[SI.CACHED_AUDSTAT.AUDSTAT]
+@@:	MOV	CL,CS:[DI.CACHED_AUDSTAT.AUDSTAT]
 	CMP	CL,AUDSTAT_PLAYING
 	SETE	CH
 	SHR	CH,1
-	POP	SI
 	RET
 
 REDBOOK2HSG:
@@ -1617,8 +1593,8 @@ SECTOR  DD      0
 
 HBA     DD      0
 PORT    DW      6 DUP (0)
-ACL     DD      6 DUP (0)
-ACT     DD      6 DUP (0)
+ACL     DW      6 DUP (0)	; *segments* of 1-kiB-aligned Command Lists
+ACT     DW      6 DUP (0)	; *segments* of 128-byte-aligned Command Tables
 ASTAT	LABEL	CACHED_AUDSTAT
 	DQ	6 DUP (0)
 .ERRNZ	(SIZE ASTAT) - 8
@@ -1712,8 +1688,9 @@ LARG2:  LODSB
         SUB     AL,'0' - 1
         MOV     AH,0
         MOV     BP,AX
-NOARG:  PUSH    CS
-        POP     DS
+NOARG:  MOV	AX,CS
+	MOV	DS,AX
+	MOV	ES,AX
 	; Class code / subclass / ProgIF / RevID of first device on Bus 0
         MOV     EDX,80000008H
 FNDHBA: CALL    GETPCI
@@ -1796,29 +1773,22 @@ ENDPRT: MOV     CX,SI
         PUSH    CX
         MOV     SI,OFFSET PORT
         MOV     DI,OFFSET ACL
-GETCL:  MOV     AX,DS:[SI]
-        ADD     SI,2
+GETCL:  LODSW
 	;ADD	AX,CLB
         CALL    GETHBA
-	MOV	EDX,EAX
-	SHR	EDX,4
-	AND	AX,0FH
-        MOV     DS:[DI],AX
-        MOV     DS:[DI+2],DX
-        ADD     DI,4
+	; lower nibble always zero because CL is 1-kiB-aligned!
+	SHR	EAX,4
+	STOSW
         LOOP    GETCL
         POP     CX
         MOV     SI,OFFSET ACL
         MOV     DI,OFFSET ACT
-GETCT:  LFS     BP,DS:[SI]
-        ADD     SI,4
-        MOV     EAX,DWORD PTR FS:[BP.CMD_HDR.CTBA]
-	MOV	EDX,EAX
-	SHR	EDX,4
-	AND	AX,0FH
-        MOV     DS:[DI],AX
-        MOV     DS:[DI+2],DX
-        ADD     DI,4
+GETCT:  MOV     FS,DS:[SI]
+        ADD     SI,2
+        MOV     EAX,DWORD PTR FS:[CMD_HDR.CTBA]
+	; lower nibble always zero because CT is 128-byte-aligned!
+	SHR	EAX,4
+	STOSW
         LOOP    GETCT
         MOV     AL,DS:[COUNT]
         ADD     AL,'0'
@@ -1835,7 +1805,7 @@ GETCT:  LFS     BP,DS:[SI]
         LEA     DX,SECBUF
         ADD     EAX,EDX
         MOV     DS:[PBUFF],EAX
-	XOR	DX,DX	; indicate no cached audio status
+	XOR	DI,DI	; indicate no cached audio status
         JMP     EXIT
 
 INACT:  MOV     DX,OFFSET MESS5
@@ -1849,8 +1819,8 @@ NG1:    PUSH    CS
         POP     DS
         MOV     AH,9
         INT     21H
-	XOR	EDX,EDX	; indicate no cached audio status
-        MOV     WORD PTR CS:[BASE+4],DX
+	XOR	DI,DI	; indicate no cached audio status
+        MOV     WORD PTR CS:[BASE+4],DI
         JMP     UNKCMD
 
 MESS    DB      13,10,'AHCI Optical Drive Driver  Version 1.1',13,10
