@@ -29,6 +29,9 @@ FIS_TYPE_PIO_SETUP	EQU 05FH	; PIO setup FIS - device to host
 FIS_TYPE_DEV_BITS	EQU 0A1H	; Set device bits FIS - device to host
 
 ATAPI_REQUEST_SENSE	EQU 003H	; request sense information
+ATAPI_SOFT_RESET	EQU 008H
+ATAPI_START_STOP	EQU 01BH	; start / stop / eject / load medium
+ATAPI_PREVENT_REMOVAL	EQU 01EH	; prevent / allow media removal
 ATAPI_READ		EQU 028H	; read "user data" of sectors
 ATAPI_GET_EVTSTAT_NOTIF	EQU 04AH	; get event status notification
 ATAPI_MODE_SENSE	EQU 05AH
@@ -145,6 +148,21 @@ PRDT_ENTRY	STRUC
 	RSV0	DD ?
 	DBC_I	DD ?	; data byte count
 PRDT_ENTRY	ENDS
+
+ATAPI_START_STOP_CMD	STRUC
+	OPCODE	DB ATAPI_START_STOP
+	IMMED	DB ?
+		DW ?
+	S_LOEJ	DD ?
+		DD ?
+ATAPI_START_STOP_CMD	ENDS
+
+ATAPI_PREVENT_CMD	STRUC
+	OPCODE	DB ATAPI_PREVENT_REMOVAL
+		DB 3 DUP (?); padding
+	PREVENT	DD ?
+		DD ?
+ATAPI_PREVENT_CMD	ENDS
 
 ATAPI_READ_CMD		STRUC
 	OPCODE	DB ATAPI_READ
@@ -266,14 +284,14 @@ REQ_INIT	STRUC
 	BDEVNUM	DB 0
 REQ_INIT	ENDS
 
-REQ_IOCTLI	STRUC
+REQ_IOCTL	STRUC
 		REQ_HDR <?>
 	MEDDESC	DB 0
 	ADDRESS	DD ?
 	COUNT	DW ?
 	START	DW 0
 		DD 0
-REQ_IOCTLI	ENDS
+REQ_IOCTL	ENDS
 
 REQ_READL	STRUC
 		REQ_HDR <?>
@@ -307,6 +325,11 @@ IOCTL_MEDIA	STRUC
 	CMDCODE	DB 9
 	MEDBYTE	DB ?
 IOCTL_MEDIA	ENDS
+
+IOCTL_LOCKDR	STRUC
+	CMDCODE	DB 1
+	DOLOCK	DB ?	; 1 = lock, 0 = unlock, anything else = error
+IOCTL_LOCKDR	ENDS
 
 ; bitfields
 ; for BARINFO:
@@ -351,6 +374,9 @@ IMMED	EQU	1
 ; for SKEY_IL:
 SKEY_FD	EQU	0FH	; lower four bits are sense key
 ILI	EQU	20H	; illegal length indicator
+; for S_LOEJ:
+ST_STOP	EQU	01H	; 1 = start/load, 0 = stop/eject
+LOEJ	EQU	02H	; we want to load/eject rather than just start/stop
 ; for ATAPI_READ_CD.FLAGS:
 RD_SYNC	EQU	80H	; read synch field
 RD_HDR	EQU	40H	; read Mode 1 or Form 1 4-byte header
@@ -433,12 +459,17 @@ EXIT1:  LDS     BX,DWORD PTR CS:[HDROFF]
         MOV     AX,CS:[EXVAL]
         RETF
 
-IOCTLI: LES     SI,FAR PTR DS:[BX.REQ_IOCTLI.ADDRESS]
-        MOV     AL,ES:[SI]
-        CMP     AL,(TOT_IVEC SHR 1)
-        JNC     UNKCMD
+IOCTLO: MOV	AH,(TOT_OVEC SHR 1)
+        MOV     DI,OFFSET OVEC
+	JMP	SHORT IOCTL
+
+IOCTLI: MOV	AH,(TOT_IVEC SHR 1)
         MOV     DI,OFFSET IVEC
-IOCTL:  ADD     AL,AL
+IOCTL:  LES     SI,FAR PTR DS:[BX.REQ_IOCTL.ADDRESS]
+        MOV     AL,ES:[SI]
+        CMP     AL,AH
+        JNC     UNKCMD
+	ADD     AL,AL
         SUB     AH,AH
         ADD     DI,AX
         JMP     WORD PTR CS:[DI]
@@ -542,6 +573,69 @@ MEDEND: PUSH    SI
         JZ      MEDEND
         JMP     EXIT
 
+LDEJECT:; at this point, AX is zero for eject, or 0Ah (i.e. non-zero) for load
+	PUSH	AX
+        CALL    SETUP
+        MOV     EAX,EDI
+        ADD     EAX,CMD_TBL.ACMD + ATAPI_START_STOP_CMD.OPCODE
+        MOV     ECX,ATAPI_START_STOP OR (IMMED SHL 8)
+        CALL    PUTMEM
+        MOV     EAX,EDI
+        ADD     EAX,CMD_TBL.ACMD + ATAPI_START_STOP_CMD.S_LOEJ
+        MOV     ECX,LOEJ
+	POP	DX
+	TEST	DX,DX
+	JZ	@F
+	OR	CL,ST_STOP		; we want to load iff cmd is non-zero
+@@:     CALL    PUTMEM
+        MOV     EAX,EDI
+        ADD     EAX,CMD_TBL.ACMD + 8	; zero out padding bytes
+        MOV     CL,0
+        CALL    PUTMEM
+        CALL    REQECX
+        AND     AL,AL
+        JNZ     BAD
+	JMP	EXIT
+
+LOCKDR:	MOVZX	AX,ES:[SI.IOCTL_LOCKDR.DOLOCK]
+	CMP	AL,1
+	JA	UNKCMD
+	PUSH	AX
+        CALL    SETUP
+        MOV     EAX,EDI
+        ADD     EAX,CMD_TBL.ACMD + ATAPI_PREVENT_CMD.OPCODE
+        MOV     ECX,ATAPI_PREVENT_REMOVAL
+        CALL    PUTMEM
+        MOV     EAX,EDI
+        ADD     EAX,CMD_TBL.ACMD + ATAPI_PREVENT_CMD.PREVENT
+	POP	CX			; get back lock/unlock from stack
+        CALL    PUTMEM
+        MOV     EAX,EDI
+        ADD     EAX,CMD_TBL.ACMD + 8	; zero out padding bytes
+        MOV     CL,0
+        CALL    PUTMEM
+        CALL    REQECX
+        AND     AL,AL
+        JNZ     BAD
+	JMP	EXIT
+
+DORESET:CALL    SETUP
+        MOV     EAX,EDI
+        ADD     EAX,CMD_TBL.ACMD
+        MOV     ECX,ATAPI_SOFT_RESET
+        CALL    PUTMEM
+        MOV     EAX,EDI
+        ADD     EAX,CMD_TBL.ACMD + 4	; zero out padding bytes
+        MOV     CL,0
+        CALL    PUTMEM
+        MOV     EAX,EDI
+        ADD     EAX,CMD_TBL.ACMD + 8	; zero out padding bytes
+        CALL    PUTMEM
+        CALL    REQECX
+        AND     AL,AL
+        JNZ     BAD
+	JMP	EXIT
+
 READL:  CMP     DS:[BX.REQ_READL.AMODE],1
         JA      UNKCMD
         MOV     EAX,DS:[BX.REQ_READL.SECTOR]
@@ -586,7 +680,7 @@ READLP: CMP     WORD PTR CS:[SECCNT],0
         CALL    REQECX
         AND     AL,AL
         JZ      GOOD
-        CALL    SETUP
+BAD:    CALL    SETUP
         CALL    REQSEN
         AND     AL,AL	; will be either zero (i.e. success) or ERROR_GENERAL
         JNZ     ERRORX
@@ -862,7 +956,7 @@ PUTMEM: PUSH    EDX                     ;EAX = ADDR  ECX = VALUE
 
 ; vectors for requests < 80h (general block/char device command codes)
 VECTOR  DW      INIT,UNKCMD,UNKCMD,IOCTLI,UNKCMD,UNKCMD,UNKCMD,UNKCMD
-        DW      UNKCMD,UNKCMD,UNKCMD,UNKCMD,UNKCMD,EXIT,EXIT
+        DW      UNKCMD,UNKCMD,UNKCMD,UNKCMD,IOCTLO,EXIT,EXIT
 TOT_LOVEC EQU	$ - VECTOR
 
 ; vectors for requests >= 80h (CD-specific command codes)
@@ -873,6 +967,9 @@ TOT_HIVEC EQU	$ - VECT2
 IVEC    DW      GETHDR,UNKCMD,UNKCMD,UNKCMD,UNKCMD,UNKCMD,DEVST,SECSIZ
         DW      UNKCMD,MEDIA
 TOT_IVEC EQU	$ - IVEC
+; vectors for IOCTL OUTPUT requests
+OVEC    DW      LDEJECT,LOCKDR,DORESET,UNKCMD,UNKCMD,LDEJECT
+TOT_OVEC EQU	$ - OVEC
 
 HDROFF  DW      0
 HDRSEG  DW      0
