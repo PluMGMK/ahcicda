@@ -11,6 +11,8 @@ RAW_SECTOR_SIZE		EQU 930H
 ATA_PACKET_CMD		EQU 0A0H
 ATA_FEATURE_DMA		EQU 1
 
+TNO_LEADOUT		EQU 0AAH	; track number identifying leadout
+
 HBA_PxCMD_ST		EQU 0001H	; start
 HBA_PxCMD_CLO		EQU 0008H	; command list override
 HBA_PxCMD_FRE		EQU 0010H	; FIS receive enable
@@ -35,11 +37,13 @@ ATAPI_PREVENT_REMOVAL	EQU 01EH	; prevent / allow media removal
 ATAPI_CDROM_CAPACITY	EQU 025H	; read CD-ROM capacity
 ATAPI_READ		EQU 028H	; read "user data" of sectors
 ATAPI_READ_SUBCHAN	EQU 042H	; read sub-channel info
+ATAPI_READ_TOC		EQU 043H
 ATAPI_GET_EVTSTAT_NOTIF	EQU 04AH	; get event status notification
 ATAPI_MODE_SENSE	EQU 05AH
 ATAPI_READ_CD		EQU 0BEH	; read CD-ROM sector(s)
 
-ATAPI_SUBCHAN_MSF	EQU 02H
+ATAPI_SUBCHAN_MSF_BIT	EQU 1		; BIT 1 => use MSF format
+ATAPI_SUBCHAN_MSF	EQU 1 SHL ATAPI_SUBCHAN_MSF_BIT
 ATAPI_SUBCHAN_SUBQ	EQU 40H
 SUBCHAN_FORMAT_CURPOS	EQU 01H
 SUBCHAN_FORMAT_CATNO	EQU 02H
@@ -215,6 +219,36 @@ SUBCHAN_CURPOS_DATA	STRUC
 	RPOS	DD ?	; BIG-ENDIAN track-relative head position
 SUBCHAN_CURPOS_DATA	ENDS
 
+ATAPI_READ_TOC_CMD	STRUC
+	OPCODE	DB ATAPI_READ_TOC
+	MSF	DB ?	; 0 = HSG, 2 = RedBook
+	FORMAT	DB ?
+		DB 3 DUP (0)
+	TNO	DB ?	; Track Number
+	ALLOCLH	DB ?	; BIG-ENDIAN allocation length - high byte
+	ALLOCLL	DB ?	; BIG-ENDIAN allocation length - low byte
+		DB 3 DUP (0)
+ATAPI_READ_TOC_CMD	ENDS
+
+ATAPI_TOC_HDR	STRUC
+	TOCLEN	DW ?	; BIG-ENDIAN
+	LTNO	DB ?	; lowest track number
+	HTNO	DB ?	; highest track number
+ATAPI_TOC_HDR	ENDS
+
+ATAPI_TOC_TRACK	STRUC
+		DB 0	; reserved
+	CTLADR	DB ?
+	TNO	DB ?	; track number
+		DB 0	; reserved
+	ADDRESS	DD ?
+ATAPI_TOC_TRACK	ENDS
+
+ATAPI_TOC_DATA	STRUC
+	HDR	ATAPI_TOC_HDR <?>
+	TRACKS	ATAPI_TOC_TRACK <?>
+ATAPI_TOC_DATA	ENDS
+
 ATAPI_CAPACITY_DATA	STRUC
 	NUMSEC	DD ?	; BIG-ENDIAN # sectors
 	SECSIZE	DD ?	; BIG-ENDIAN size in bytes (always COOKED_SECTOR_SIZE)
@@ -384,6 +418,20 @@ IOCTL_MEDIA	STRUC
 	MEDBYTE	DB ?
 IOCTL_MEDIA	ENDS
 
+IOCTL_ADINFO	STRUC	; audio disc info
+	CMDCODE	DB 10
+	LTNO	DB ?	; lowest track number
+	HTNO	DB ?	; highest track number
+	LEADOUT	DD ?	; starting point of leadout track
+IOCTL_ADINFO	ENDS
+
+IOCTL_ATINFO	STRUC	; audio track info
+	CMDCODE	DB 11
+	TNO	DB ?	; track number
+	ADDRESS	DD ?	; starting point of track
+	CTLADR	DB ?
+IOCTL_ATINFO	ENDS
+
 IOCTL_LOCKDR	STRUC
 	CMDCODE	DB 1
 	DOLOCK	DB ?	; 1 = lock, 0 = unlock, anything else = error
@@ -549,7 +597,7 @@ LOCHEAD:MOVZX	AX,ES:[SI.IOCTL_LOCHEAD.AMODE]
         ADD     EAX,CMD_TBL.ACMD + ATAPI_READ_SUBCHAN_CMD.OPCODE
 	POP	CX
 	; convert a "1" to an "MSF", in the correct field
-	SHL	CX,1 + (ATAPI_READ_SUBCHAN_CMD.MSF SHL 3)
+	SHL	CX,ATAPI_SUBCHAN_MSF_BIT + (ATAPI_READ_SUBCHAN_CMD.MSF SHL 3)
         OR      ECX,ATAPI_READ_SUBCHAN OR (ATAPI_SUBCHAN_SUBQ SHL (ATAPI_READ_SUBCHAN_CMD.SUBQ SHL 3)) OR (SUBCHAN_FORMAT_CURPOS SHL (ATAPI_READ_SUBCHAN_CMD.FORMAT SHL 3))
         CALL    PUTMEM
         MOV     EAX,EDI
@@ -667,7 +715,6 @@ MEDIA:
         JMP     MEDEND
 MEDCHG: MOV     BYTE PTR ES:[SI.IOCTL_MEDIA.MEDBYTE],0	; don't know if changed
 MEDEND: PUSH    SI
-        CALL    SETUP
         CALL    REQSEN
         POP     SI
         MOV     AL,FS:[ATAPI_REQSEN_DATA.SKEY_IL]
@@ -677,6 +724,34 @@ MEDEND: PUSH    SI
         CMP     AL,6					; UNIT ATTENTION
         JZ      MEDEND
         JMP     EXIT
+
+ADINFO:	PUSH	SI
+	MOV	AL,TNO_LEADOUT
+	CALL	RDTOC
+	POP	SI
+        AND     AL,AL
+        JNZ     BAD
+	; LTNO & HTNO form a single word together, byte order is correct
+	MOV	AX,WORD PTR FS:[ATAPI_TOC_DATA.HDR.LTNO]
+	MOV	WORD PTR ES:[SI.IOCTL_ADINFO.LTNO],AX
+	MOV	EAX,FS:[ATAPI_TOC_DATA.TRACKS.ADDRESS]
+	BSWAP	EAX
+	MOV	ES:[SI.IOCTL_ADINFO.LEADOUT],EAX
+	JMP	EXIT
+
+ATINFO:	PUSH	SI
+	MOV	AL,ES:[SI.IOCTL_ATINFO.TNO]
+	CALL	RDTOC
+	POP	SI
+        AND     AL,AL
+        JNZ     BAD
+	MOV	AL,FS:[ATAPI_TOC_DATA.TRACKS.CTLADR]
+	ROR	AL,4	; Swap Control/ADR!
+	MOV	ES:[SI.IOCTL_ATINFO.CTLADR],AL
+	MOV	EAX,FS:[ATAPI_TOC_DATA.TRACKS.ADDRESS]
+	BSWAP	EAX
+	MOV	ES:[SI.IOCTL_ATINFO.ADDRESS],EAX
+	JMP	EXIT
 
 LDEJECT:; at this point, AX is zero for eject, or 0Ah (i.e. non-zero) for load
 	PUSH	AX
@@ -785,8 +860,7 @@ READLP: CMP     WORD PTR CS:[SECCNT],0
         CALL    REQECX
         AND     AL,AL
         JZ      GOOD
-BAD:    CALL    SETUP
-        CALL    REQSEN
+BAD:    CALL    REQSEN
         AND     AL,AL	; will be either zero (i.e. success) or ERROR_GENERAL
         JNZ     ERRORX
         MOV     AL,FS:[ATAPI_REQSEN_DATA.SKEY_IL]
@@ -888,7 +962,8 @@ WAITST: MOV     AX,BP
         JZ      WAITST
         RET
 
-REQSEN: MOV     EAX,EDI
+REQSEN: CALL    SETUP
+	MOV     EAX,EDI
         ADD     EAX,CMD_TBL.ACMD + ATAPI_REQUEST_SENSE_CMD.OPCODE
         MOV     ECX,ATAPI_REQUEST_SENSE
         CALL    PUTMEM
@@ -936,6 +1011,26 @@ FIN:    MOV     AX,BP
         CALL    STOP
         XOR     AX,AX
 PROCER: RET
+
+RDTOC:	; read an entry from the CD Table of Contents, in MSF format
+	; AL = desired track number
+	PUSH	AX
+	CALL	SETUP
+	MOV     EAX,EDI
+        ADD     EAX,CMD_TBL.ACMD + ATAPI_READ_TOC_CMD.OPCODE
+        MOV     ECX,ATAPI_READ_TOC OR (ATAPI_SUBCHAN_MSF SHL (ATAPI_READ_TOC_CMD.MSF SHL 3))
+        CALL    PUTMEM
+        MOV     EAX,EDI
+        ADD     EAX,CMD_TBL.ACMD + ATAPI_READ_TOC_CMD.TNO - 2
+        POP	CX	; get track number
+	XOR	CH,CH	; zero ALLOCLH
+	SHL	ECX,10h	; CL => TNO, CH => ALLOCLH
+        CALL    PUTMEM
+        MOV     EAX,EDI
+        ADD     EAX,CMD_TBL.ACMD + ATAPI_READ_TOC_CMD.ALLOCLL
+        MOV     ECX,SIZE ATAPI_TOC_DATA
+        CALL    PUTMEM
+	JMP	REQECX
 
 STOP:   MOV     AX,BP
         ADD     AX,HBA_PRT.CMD
@@ -1064,7 +1159,7 @@ TOT_HIVEC EQU	$ - VECT2
 
 ; vectors for IOCTL INPUT requests
 IVEC    DW      GETHDR,LOCHEAD,UNKCMD,UNKCMD,UNKCMD,UNKCMD,DEVST,SECSIZ
-        DW      VOLSIZ,MEDIA
+        DW      VOLSIZ,MEDIA,ADINFO,ATINFO
 TOT_IVEC EQU	$ - IVEC
 ; vectors for IOCTL OUTPUT requests
 OVEC    DW      LDEJECT,LOCKDR,DORESET,UNKCMD,UNKCMD,LDEJECT
