@@ -8,6 +8,7 @@ SATACAP_ID		EQU 12H
 COOKED_SECTOR_SIZE	EQU 800H	; 2048 bytes
 RAW_SECTOR_SIZE		EQU 930H
 
+ATA_SOFTRESET_CMD	EQU 008H	; ATAPI Soft Reset is an ATA command!
 ATA_PACKET_CMD		EQU 0A0H
 ATA_FEATURE_DMA		EQU 1
 
@@ -30,8 +31,10 @@ FIS_TYPE_BIST		EQU 058H	; BIST activate FIS - bidirectional
 FIS_TYPE_PIO_SETUP	EQU 05FH	; PIO setup FIS - device to host
 FIS_TYPE_DEV_BITS	EQU 0A1H	; Set device bits FIS - device to host
 
+; FIS size in DWORDs
+FIS_SIZE_REG_H2D	EQU (SIZE FIS_REG_H2D) SHR 2
+
 ATAPI_REQUEST_SENSE	EQU 003H	; request sense information
-ATAPI_SOFT_RESET	EQU 008H
 ATAPI_START_STOP	EQU 01BH	; start / stop / eject / load medium
 ATAPI_PREVENT_REMOVAL	EQU 01EH	; prevent / allow media removal
 ATAPI_CDROM_CAPACITY	EQU 025H	; read CD-ROM capacity
@@ -141,13 +144,6 @@ CMD_HDR	STRUC
 	RSV1	DD 4 DUP (?)
 CMD_HDR	ENDS
 
-CMD_TBL	STRUC
-	CFIS	DB 64 DUP (?)	; command FIS
-	ACMD	DB 16 DUP (?)	; ATAPI command
-	RSV	DB 48 DUP (?)
-	PRDT	DB ?
-CMD_TBL	ENDS
-
 FIS_REG_H2D	STRUC
 	FISTYPE	DB FIS_TYPE_REG_H2D
 	PMP_C	DB ?	; port multiplier port, upper bit = command (vs control)
@@ -158,7 +154,7 @@ FIS_REG_H2D	STRUC
 	COUNT	DW ?
 	ICC	DB ?	; isochronous command completion
 	CONTROL	DB ?
-	RSV1	DD 4 DUP (?)
+	RSV1	DD ?
 FIS_REG_H2D	ENDS
 
 PRDT_ENTRY	STRUC
@@ -166,6 +162,14 @@ PRDT_ENTRY	STRUC
 	RSV0	DD ?
 	DBC_I	DD ?	; data byte count
 PRDT_ENTRY	ENDS
+
+CMD_TBL	STRUC
+	CFIS	FIS_REG_H2D <?>	; command FIS
+		DD (16 - FIS_SIZE_REG_H2D) DUP (0)
+	ACMD	DB 16 DUP (?)	; ATAPI command
+	RSV	DB 48 DUP (?)
+	PRDT	PRDT_ENTRY <?>	; may be more than one, but not for us
+CMD_TBL	ENDS
 
 ATAPI_START_STOP_CMD	STRUC
 	OPCODE	DB ATAPI_START_STOP
@@ -593,19 +597,16 @@ LOCHEAD:MOVZX	AX,ES:[SI.IOCTL_LOCHEAD.AMODE]
 	PUSH	SI
 	PUSH	AX
         CALL    SETUP
-        MOV     EAX,EDI
-        ADD     EAX,CMD_TBL.ACMD + ATAPI_READ_SUBCHAN_CMD.OPCODE
+        LEA	EAX,[EDI.CMD_TBL.ACMD + ATAPI_READ_SUBCHAN_CMD.OPCODE]
 	POP	CX
 	; convert a "1" to an "MSF", in the correct field
 	SHL	CX,ATAPI_SUBCHAN_MSF_BIT + (ATAPI_READ_SUBCHAN_CMD.MSF SHL 3)
         OR      ECX,ATAPI_READ_SUBCHAN OR (ATAPI_SUBCHAN_SUBQ SHL (ATAPI_READ_SUBCHAN_CMD.SUBQ SHL 3)) OR (SUBCHAN_FORMAT_CURPOS SHL (ATAPI_READ_SUBCHAN_CMD.FORMAT SHL 3))
         CALL    PUTMEM
-        MOV     EAX,EDI
-        ADD     EAX,CMD_TBL.ACMD + ATAPI_READ_SUBCHAN_CMD.ALLOCLH - 3
+        LEA	EAX,[EDI.CMD_TBL.ACMD + ATAPI_READ_SUBCHAN_CMD.ALLOCLH - 3]
         XOR     ECX,ECX	; clear out all these bytes
         CALL    PUTMEM
-        MOV     EAX,EDI
-        ADD     EAX,CMD_TBL.ACMD + ATAPI_READ_SUBCHAN_CMD.ALLOCLL
+        LEA	EAX,[EDI.CMD_TBL.ACMD + ATAPI_READ_SUBCHAN_CMD.ALLOCLL]
         MOV     CL,SIZE SUBCHAN_CURPOS_DATA
         CALL    PUTMEM
         CALL    REQECX
@@ -622,16 +623,13 @@ LOCHEAD:MOVZX	AX,ES:[SI.IOCTL_LOCHEAD.AMODE]
 
 DEVST:  PUSH	SI
         CALL    SETUP
-        MOV     EAX,EDI
-        ADD     EAX,CMD_TBL.ACMD + ATAPI_MODE_SENSE_CMD.OPCODE
+        LEA	EAX,[EDI.CMD_TBL.ACMD + ATAPI_MODE_SENSE_CMD.OPCODE]
         MOV     ECX,ATAPI_MODE_SENSE OR (ATAPI_PGCODE_CAP_MECHST SHL (ATAPI_MODE_SENSE_CMD.PGCODE SHL 3))
         CALL    PUTMEM
-        MOV     EAX,EDI
-        ADD     EAX,CMD_TBL.ACMD + ATAPI_MODE_SENSE_CMD.ALLOCLH - 3
+        LEA	EAX,[EDI.CMD_TBL.ACMD + ATAPI_MODE_SENSE_CMD.ALLOCLH - 3]
         XOR     ECX,ECX	; clear out all these bytes
         CALL    PUTMEM
-        MOV     EAX,EDI
-        ADD     EAX,CMD_TBL.ACMD + ATAPI_MODE_SENSE_CMD.ALLOCLL
+        LEA	EAX,[EDI.CMD_TBL.ACMD + ATAPI_MODE_SENSE_CMD.ALLOCLL]
         MOV     CL,SIZE ATAPI_CAP_MECHSTAT_RET
         CALL    PUTMEM
         CALL    REQECX
@@ -666,16 +664,13 @@ SECSIZ: LEA     BX,OFFSET SECTAB
 
 VOLSIZ: PUSH	SI
 	CALL    SETUP
-        MOV     EAX,EDI
-        ADD     EAX,CMD_TBL.ACMD
+        LEA	EAX,[EDI.CMD_TBL.ACMD]
         MOV     ECX,ATAPI_CDROM_CAPACITY
         CALL    PUTMEM
-        MOV     EAX,EDI
-        ADD     EAX,CMD_TBL.ACMD + 4	; zero out padding bytes
+        LEA	EAX,[EDI.CMD_TBL.ACMD + 4]	; zero out padding bytes
         MOV     CL,0
         CALL    PUTMEM
-        MOV     EAX,EDI
-        ADD     EAX,CMD_TBL.ACMD + 8	; zero out padding bytes
+        LEA	EAX,[EDI.CMD_TBL.ACMD + 8]	; zero out padding bytes
         CALL    PUTMEM
 	MOV	ECX,SIZE ATAPI_CAPACITY_DATA
         CALL    REQECX
@@ -690,16 +685,13 @@ VOLSIZ: PUSH	SI
 MEDIA:
         PUSH    SI
         CALL    SETUP
-        MOV     EAX,EDI
-        ADD     EAX,CMD_TBL.ACMD + ATAPI_EVTSTAT_NOTIF_CMD.OPCODE
+        LEA	EAX,[EDI.CMD_TBL.ACMD + ATAPI_EVTSTAT_NOTIF_CMD.OPCODE]
         MOV     ECX,ATAPI_GET_EVTSTAT_NOTIF OR (IMMED SHL 8)
         CALL    PUTMEM
-        MOV     EAX,EDI
-        ADD     EAX,CMD_TBL.ACMD + ATAPI_EVTSTAT_NOTIF_CMD.CLREQ
+        LEA	EAX,[EDI.CMD_TBL.ACMD + ATAPI_EVTSTAT_NOTIF_CMD.CLREQ]
         MOV     ECX,ATAPI_EVTSTAT_MEDSTAT
         CALL    PUTMEM
-        MOV     EAX,EDI
-        ADD     EAX,CMD_TBL.ACMD + ATAPI_EVTSTAT_NOTIF_CMD.LLENL
+        LEA	EAX,[EDI.CMD_TBL.ACMD + ATAPI_EVTSTAT_NOTIF_CMD.LLENL]
         MOV     ECX,SIZE ATAPI_EVTSTAT_HDR
         CALL    PUTMEM
         CALL    REQECX
@@ -756,20 +748,17 @@ ATINFO:	PUSH	SI
 LDEJECT:; at this point, AX is zero for eject, or 0Ah (i.e. non-zero) for load
 	PUSH	AX
         CALL    SETUP
-        MOV     EAX,EDI
-        ADD     EAX,CMD_TBL.ACMD + ATAPI_START_STOP_CMD.OPCODE
+        LEA	EAX,[EDI.CMD_TBL.ACMD + ATAPI_START_STOP_CMD.OPCODE]
         MOV     ECX,ATAPI_START_STOP OR (IMMED SHL 8)
         CALL    PUTMEM
-        MOV     EAX,EDI
-        ADD     EAX,CMD_TBL.ACMD + ATAPI_START_STOP_CMD.S_LOEJ
+        LEA	EAX,[EDI.CMD_TBL.ACMD + ATAPI_START_STOP_CMD.S_LOEJ]
         MOV     ECX,LOEJ
 	POP	DX
 	TEST	DX,DX
 	JZ	@F
-	OR	CL,ST_STOP		; we want to load iff cmd is non-zero
+	OR	CL,ST_STOP			; load iff cmd is non-zero
 @@:     CALL    PUTMEM
-        MOV     EAX,EDI
-        ADD     EAX,CMD_TBL.ACMD + 8	; zero out padding bytes
+        LEA	EAX,[EDI.CMD_TBL.ACMD + 8]	; zero out padding bytes
         MOV     CL,0
         CALL    PUTMEM
         CALL    REQECX
@@ -782,16 +771,13 @@ LOCKDR:	MOVZX	AX,ES:[SI.IOCTL_LOCKDR.DOLOCK]
 	JA	UNKCMD
 	PUSH	AX
         CALL    SETUP
-        MOV     EAX,EDI
-        ADD     EAX,CMD_TBL.ACMD + ATAPI_PREVENT_CMD.OPCODE
+        LEA	EAX,[EDI.CMD_TBL.ACMD + ATAPI_PREVENT_CMD.OPCODE]
         MOV     ECX,ATAPI_PREVENT_REMOVAL
         CALL    PUTMEM
-        MOV     EAX,EDI
-        ADD     EAX,CMD_TBL.ACMD + ATAPI_PREVENT_CMD.PREVENT
-	POP	CX			; get back lock/unlock from stack
+        LEA	EAX,[EDI.CMD_TBL.ACMD + ATAPI_PREVENT_CMD.PREVENT]
+	POP	CX				; get lock/unlock from stack
         CALL    PUTMEM
-        MOV     EAX,EDI
-        ADD     EAX,CMD_TBL.ACMD + 8	; zero out padding bytes
+        LEA	EAX,[EDI.CMD_TBL.ACMD + 8]	; zero out padding bytes
         MOV     CL,0
         CALL    PUTMEM
         CALL    REQECX
@@ -800,20 +786,18 @@ LOCKDR:	MOVZX	AX,ES:[SI.IOCTL_LOCKDR.DOLOCK]
 	JMP	EXIT
 
 DORESET:CALL    SETUP
-        MOV     EAX,EDI
-        ADD     EAX,CMD_TBL.ACMD
-        MOV     ECX,ATAPI_SOFT_RESET
+	; we're not sending an ATAPI packet,
+	; nor are we receiving data (via PRDTs)
+        LEA     EAX,[ESI.CMD_HDR.CFL_AWP]
+        MOV     ECX,FIS_SIZE_REG_H2D AND CFL_FLD
         CALL    PUTMEM
-        MOV     EAX,EDI
-        ADD     EAX,CMD_TBL.ACMD + 4	; zero out padding bytes
-        MOV     CL,0
+	; we're sending a SOFTRESET command, which is not a DMA command
+        LEA     EAX,[EDI.CMD_TBL.CFIS.FISTYPE]
+        MOV     ECX,FIS_TYPE_REG_H2D OR (CMDBIT SHL 8) OR (ATA_SOFTRESET_CMD SHL 16)
         CALL    PUTMEM
-        MOV     EAX,EDI
-        ADD     EAX,CMD_TBL.ACMD + 8	; zero out padding bytes
-        CALL    PUTMEM
-        CALL    REQECX
-        AND     AL,AL
-        JNZ     BAD
+        CALL    DOIT
+        AND     AL,AL	; will be either zero (i.e. success) or ERROR_GENERAL
+        JNZ     ERRORX
 	JMP	EXIT
 
 READL:  CMP     DS:[BX.REQ_READL.AMODE],1
@@ -831,8 +815,7 @@ READL:  CMP     DS:[BX.REQ_READL.AMODE],1
 READLP: CMP     WORD PTR CS:[SECCNT],0
         JZ      EXIT
         CALL    SETUP
-        MOV     EAX,EDI
-        ADD     EAX,CMD_TBL.ACMD + ATAPI_READ_CMD.OPCODE
+        LEA	EAX,[EDI.CMD_TBL.ACMD + ATAPI_READ_CMD.OPCODE]
         MOV     ECX,CS:[SECTOR]
         SHR     ECX,16
         XCHG    CL,CH
@@ -841,13 +824,11 @@ READLP: CMP     WORD PTR CS:[SECCNT],0
         MOVZX   SI,DS:[BX.REQ_READL.RDMODE]
 	MOVZX	CX,CS:CMDTAB[SI]
         CALL    PUTMEM
-        MOV     EAX,EDI
-        ADD     EAX,CMD_TBL.ACMD + ATAPI_READ_CMD.LBA_BE + 2
+        LEA	EAX,[EDI.CMD_TBL.ACMD + ATAPI_READ_CMD.LBA_BE + 2]
         MOVZX   ECX,WORD PTR CS:[SECTOR]
         XCHG    CL,CH
         CALL    PUTMEM
-        MOV     EAX,EDI
-        ADD     EAX,CMD_TBL.ACMD + ATAPI_READ_CMD.LEN_BE + 1
+        LEA	EAX,[EDI.CMD_TBL.ACMD + ATAPI_READ_CMD.LEN_BE + 1]
         MOV     ECX,1	; one sector at a time
 	TEST	SI,SI	; cooked read?
 	JZ	@F
@@ -897,114 +878,90 @@ SETUP:  XOR     AH,AH
         ADD     DI,AX
         MOV     ESI,CS:[SI]
         MOV     EDI,CS:[DI]
-        MOV     EAX,ESI
-	;ADD	EAX,CMD_HDR.CFL_AWP
-        MOV     ECX,(1 SHL PRDTLSH) OR ISATAPI OR (5 AND CFL_FLD)
+        LEA     EAX,[ESI.CMD_HDR.CFL_AWP]
+        MOV     ECX,(1 SHL PRDTLSH) OR ISATAPI OR (FIS_SIZE_REG_H2D AND CFL_FLD)
         CALL    PUTMEM
-        MOV     EAX,ESI
-        ADD     EAX,CMD_HDR.PRDBC
+        LEA     EAX,[ESI.CMD_HDR.PRDBC]
         XOR     ECX,ECX
         CALL    PUTMEM
-        MOV     EAX,EDI
-	;ADD	EAX,CMD_TBL.CFIS + FIS_REG_H2D.FIS_TYPE
+        LEA     EAX,[EDI.CMD_TBL.CFIS.FISTYPE]
         MOV     ECX,FIS_TYPE_REG_H2D OR (CMDBIT SHL 8) OR (ATA_PACKET_CMD SHL 16) OR (ATA_FEATURE_DMA SHL 24)
         CALL    PUTMEM
-        MOV     EAX,EDI
-	ADD	EAX,CMD_TBL.CFIS + FIS_REG_H2D.LBAL_DV
+        LEA     EAX,[EDI.CMD_TBL.CFIS.LBAL_DV]
         MOV     ECX,0FFFF00H	; clear device reg, set LBA[23:0] to 0FFFF00H
         CALL    PUTMEM
-        MOV     EAX,EDI
-	ADD	EAX,CMD_TBL.CFIS + FIS_REG_H2D.LBAH_FH
+        LEA	EAX,[EDI.CMD_TBL.CFIS.LBAH_FH]
         XOR     ECX,ECX
         CALL    PUTMEM
-        MOV     EAX,EDI
-	ADD	EAX,CMD_TBL.CFIS + FIS_REG_H2D.COUNT
+        LEA	EAX,[EDI.CMD_TBL.CFIS.COUNT]
         MOV     ECX,1
         CALL    PUTMEM
         MOV     ECX,CS:[PBUFF]
-        MOV     EAX,EDI
-        ADD     EAX,CMD_TBL.PRDT + PRDT_ENTRY.DBA
+        LEA	EAX,[EDI.CMD_TBL.PRDT.DBA]
         CALL    PUTMEM
-        MOV     EAX,EDI
-        ADD     EAX,CMD_TBL.PRDT + PRDT_ENTRY.DBA + 4
+        LEA	EAX,[EDI.CMD_TBL.PRDT.DBA + 4]
         XOR     ECX,ECX
         CALL    PUTMEM
-        MOV     EAX,EDI
-        ADD     EAX,CMD_TBL.PRDT + PRDT_ENTRY.RSV0
+        LEA	EAX,[EDI.CMD_TBL.PRDT.RSV0]
         CALL    PUTMEM
-        MOV     AX,BP
-        ADD     AX,HBA_PRT.IE
+        LEA	AX,[BP.HBA_PRT.IE]
         XOR     ECX,ECX
         CALL    PUTHBA
-        MOV     AX,BP
-        ADD     AX,HBA_PRT.IS
-        MOV     ECX,-1
+        LEA	AX,[BP.HBA_PRT.IS]
+        NOT     ECX
         CALL    PUTHBA
-        MOV     AX,BP
-        ADD     AX,HBA_PRT.SERR
+        LEA	AX,[BP.HBA_PRT.SERR]
         CALL    PUTHBA
-        MOV     AX,BP
-        ADD     AX,HBA_PRT.CMD
+        LEA	AX,[BP.HBA_PRT.CMD]
         CALL    GETHBA
         MOV     ECX,EAX
         OR      CL,HBA_PxCMD_FRE
-        MOV     AX,BP
-        ADD     AX,HBA_PRT.CMD
+        LEA	AX,[BP.HBA_PRT.CMD]
         CALL    PUTHBA
         OR      CL,HBA_PxCMD_ST
-        MOV     AX,BP
-        ADD     AX,HBA_PRT.CMD
+        LEA	AX,[BP.HBA_PRT.CMD]
         CALL    PUTHBA
-WAITST: MOV     AX,BP
-        ADD     AX,HBA_PRT.CMD
+WAITST: LEA	AX,[BP.HBA_PRT.CMD]
         CALL    GETHBA
         TEST    AX,HBA_PxCMD_CR
         JZ      WAITST
         RET
 
 REQSEN: CALL    SETUP
-	MOV     EAX,EDI
-        ADD     EAX,CMD_TBL.ACMD + ATAPI_REQUEST_SENSE_CMD.OPCODE
+	LEA	EAX,[EDI.CMD_TBL.ACMD + ATAPI_REQUEST_SENSE_CMD.OPCODE]
         MOV     ECX,ATAPI_REQUEST_SENSE
         CALL    PUTMEM
-        MOV     EAX,EDI
-        ADD     EAX,CMD_TBL.ACMD + ATAPI_REQUEST_SENSE_CMD.ALLOCL
+        LEA	EAX,[EDI.CMD_TBL.ACMD + ATAPI_REQUEST_SENSE_CMD.ALLOCL]
         MOV     CL,SIZE ATAPI_REQSEN_DATA
         CALL    PUTMEM
-        MOV     EAX,EDI
-        ADD     EAX,CMD_TBL.ACMD + 8	; zero out padding bytes
+        LEA	EAX,[EDI.CMD_TBL.ACMD + 8]	; zero out padding bytes
         MOV     CL,0
         CALL    PUTMEM
 	MOV	ECX,SIZE ATAPI_REQSEN_DATA
-REQECX: MOV     EAX,EDI			; here ECX = number of bytes needed
-        ADD     EAX,CMD_TBL.PRDT + PRDT_ENTRY.DBC_I
+REQECX: ; here ECX = number of bytes needed
+        LEA	EAX,[EDI.CMD_TBL.PRDT.DBC_I]
 	DEC	ECX			; # bytes - 1
         OR      ECX,DBC_INT		; set interrupt flag
         CALL    PUTMEM
-DOIT:   MOV     AX,BP
-        ADD     AX,HBA_PRT.CI
+DOIT:   LEA	AX,[BP.HBA_PRT.CI]
         MOV     ECX,1
         CALL    PUTHBA
-WAITEN: MOV     AX,BP
-        ADD     AX,HBA_PRT.CI
+WAITEN: LEA	AX,[BP.HBA_PRT.CI]
         CALL    GETHBA
         AND     EAX,EAX
         JZ      FIN
-        MOV     AX,BP
-        ADD     AX,HBA_PRT.IS
+        LEA	AX,[BP.HBA_PRT.IS]
         CALL    GETHBA
         TEST    EAX,HBA_PxIS_TFES
         JNZ     FINERR
-        MOV     AX,BP
-        ADD     AX,HBA_PRT.SERR
+        LEA	AX,[BP.HBA_PRT.SERR]
         CALL    GETHBA
         AND     EAX,EAX
         JZ      WAITEN
 FINERR: CALL    STOP
         MOV     AL,ERR_GENERAL
         JMP     PROCER
-FIN:    MOV     AX,BP
-        ADD     AX,HBA_PRT.TFD
+FIN:    LEA	AX,[BP.HBA_PRT.TFD]
         CALL    GETHBA
         TEST    AL,TFD_ERR
         JNZ     FINERR
@@ -1016,30 +973,25 @@ RDTOC:	; read an entry from the CD Table of Contents, in MSF format
 	; AL = desired track number
 	PUSH	AX
 	CALL	SETUP
-	MOV     EAX,EDI
-        ADD     EAX,CMD_TBL.ACMD + ATAPI_READ_TOC_CMD.OPCODE
+	LEA	EAX,[EDI.CMD_TBL.ACMD + ATAPI_READ_TOC_CMD.OPCODE]
         MOV     ECX,ATAPI_READ_TOC OR (ATAPI_SUBCHAN_MSF SHL (ATAPI_READ_TOC_CMD.MSF SHL 3))
         CALL    PUTMEM
-        MOV     EAX,EDI
-        ADD     EAX,CMD_TBL.ACMD + ATAPI_READ_TOC_CMD.TNO - 2
+        LEA	EAX,[EDI.CMD_TBL.ACMD + ATAPI_READ_TOC_CMD.TNO - 2]
         POP	CX	; get track number
 	XOR	CH,CH	; zero ALLOCLH
 	SHL	ECX,10h	; CL => TNO, CH => ALLOCLH
         CALL    PUTMEM
-        MOV     EAX,EDI
-        ADD     EAX,CMD_TBL.ACMD + ATAPI_READ_TOC_CMD.ALLOCLL
+        LEA	EAX,[EDI.CMD_TBL.ACMD + ATAPI_READ_TOC_CMD.ALLOCLL]
         MOV     ECX,SIZE ATAPI_TOC_DATA
         CALL    PUTMEM
 	JMP	REQECX
 
-STOP:   MOV     AX,BP
-        ADD     AX,HBA_PRT.CMD
+STOP:   LEA	AX,[BP.HBA_PRT.CMD]
         CALL    GETHBA
         MOV     ECX,EAX
         OR      CL,HBA_PxCMD_CLO
         AND     CL,NOT (HBA_PxCMD_ST OR HBA_PxCMD_FRE)
-        MOV     AX,BP
-        ADD     AX,HBA_PRT.CMD
+        LEA	AX,[BP.HBA_PRT.CMD]
         CALL    PUTHBA
         RET
 
