@@ -801,8 +801,8 @@ LDEJECT:; at this point, AX is zero for eject, or 0Ah (i.e. non-zero) for load
         MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_START_STOP_CMD.OPCODE],ATAPI_START_STOP
         MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_START_STOP_CMD.IMMED],IMMED
         MOV     ECX,LOEJ
-	POP	DX
-	TEST	DX,DX
+	POP	AX
+	TEST	AX,AX
 	JZ	@F
 	OR	CL,ST_STOP			; load iff cmd is non-zero
 @@:     MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_START_STOP_CMD.S_LOEJ],ECX
@@ -1007,10 +1007,12 @@ RDSUBCH:; read the current subchannel information from the drive
 	; AH = desired subchannel information format, or 0 for just header
 	PUSH	SI
 	MOVZX	SI,AH
-	MOV	DL,CS:SUBCTAB[SI]
+	MOVZX	ECX,CS:SUBCTAB[SI]
+	PUSH	ECX
 	PUSH	AX
         CALL    SETUP
 	POP	AX
+	POP	ECX
         MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_READ_SUBCHAN_CMD.OPCODE],ATAPI_READ_SUBCHAN
 	; convert a "1" to an "MSF"
 	SHL	AL,ATAPI_SUBCHAN_MSF_BIT
@@ -1019,8 +1021,7 @@ RDSUBCH:; read the current subchannel information from the drive
 	TEST	AH,AH
 	JZ	@F
         MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_READ_SUBCHAN_CMD.SUBQ],ATAPI_SUBCHAN_SUBQ
-@@:     MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_READ_SUBCHAN_CMD.ALLOCLL],DL
-        MOVZX   ECX,DL
+@@:     MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_READ_SUBCHAN_CMD.ALLOCLL],CL
         CALL    REQECX
 	TEST	AL,AL
 	JNZ	@F
@@ -1303,7 +1304,7 @@ GOTCAP: ADD     DL,SATACAP.BARINFO
         MOV     DS:[HBA],EDX
         JMP     ENDHBA
 IOPORT: MOV     CX,AX
-        SHR     CL,2		; shouldn't this be CX?
+        SHR     CX,2
         AND     CL,LOW (BAROFST SHR 2)
         AND     AL,BARLOC
         SHL     AL,2
