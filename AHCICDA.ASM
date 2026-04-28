@@ -176,13 +176,38 @@ PRDT_ENTRY	STRUC
 	DBC_I	DD ?	; data byte count
 PRDT_ENTRY	ENDS
 
-CMD_TBL	STRUC
+CMD_TBL_HDR	STRUC	; size is 128 bytes, base should be 128-byte-aligned
 	CFIS	FIS_REG_H2D <?>	; command FIS
 		DD (16 - FIS_SIZE_REG_H2D) DUP (0)
 	ACMD	DB 16 DUP (?)	; ATAPI command
 	RSV	DB 48 DUP (?)
-	PRDT	PRDT_ENTRY <?>	; may be more than one, but not for us
-CMD_TBL	ENDS
+CMD_TBL_HDR	ENDS
+
+; Here's the thing: we're using command table locations provided by the BIOS.
+; We don't know much about how they're organized in memory, but we do know that
+; each one has to start on an 80H-byte boundary. That means their packing in
+; memory must leave at least enough space for this many PRDT entries:
+; (You'll find that the number is sixteen, which is plenty!)
+PRDT_SIZE	EQU ((SIZE CMD_TBL_HDR + 80H) AND (NOT 0FH)) / (SIZE PRDT_ENTRY)
+
+CMD_TBL		STRUC
+	HDR	CMD_TBL_HDR <?>
+	PRDT	PRDT_ENTRY PRDT_SIZE DUP (<?>)
+CMD_TBL		ENDS
+
+EDDS_ENTRY	STRUC
+	RADDX	DD ?
+	RSIZE	DD ?
+EDDS_ENTRY	ENDS
+
+EXT_DMA_DESC	STRUC
+	RSIZE	DD ?
+	ROFF	DD ?
+	RSEG	DD ?
+	NAVAIL	DW ?	; number of entries available in structure
+	NUSED	DW ?	; number of entries used (filled in by INT 4BH call)
+	REGIONS	EDDS_ENTRY PRDT_SIZE DUP (<?>)
+EXT_DMA_DESC	ENDS
 
 ATAPI_START_STOP_CMD	STRUC
 	OPCODE	DB ATAPI_START_STOP
@@ -735,10 +760,10 @@ LOCHEAD:MOVZX	AX,ES:[SI.IOCTL_LOCHEAD.AMODE]
 
 DEVST:  PUSH	SI
         CALL    SETUP
-        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_MODE_SENSE_CMD.OPCODE],ATAPI_MODE_SENSE
-        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_MODE_SENSE_CMD.PGCODE],ATAPI_PGCODE_CAP_MECHST
+        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_MODE_SENSE_CMD.OPCODE],ATAPI_MODE_SENSE
+        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_MODE_SENSE_CMD.PGCODE],ATAPI_PGCODE_CAP_MECHST
         MOV     ECX,SIZE ATAPI_CAP_MECHSTAT_RET
-        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_MODE_SENSE_CMD.ALLOCLL],CL
+        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_MODE_SENSE_CMD.ALLOCLL],CL
         CALL    REQECX
         POP     SI
 	MOV	EAX,REDBOOK	; we always support RedBook addressing, in code
@@ -771,7 +796,7 @@ SECSIZ: LEA     BX,OFFSET SECTAB
 
 VOLSIZ: PUSH	SI
 	CALL    SETUP
-        MOV     GS:[DI.CMD_TBL.ACMD],ATAPI_CDROM_CAPACITY
+        MOV     GS:[DI.CMD_TBL.HDR.ACMD],ATAPI_CDROM_CAPACITY
 	MOV	ECX,SIZE ATAPI_CAPACITY_DATA
         CALL    REQECX
 	POP	SI
@@ -785,11 +810,11 @@ VOLSIZ: PUSH	SI
 MEDIA:
         PUSH    SI
         CALL    SETUP
-        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_EVTSTAT_NOTIF_CMD.OPCODE],ATAPI_GET_EVTSTAT_NOTIF
-        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_EVTSTAT_NOTIF_CMD.I_LUN],IMMED
-        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_EVTSTAT_NOTIF_CMD.CLREQ],ATAPI_EVTSTAT_MEDSTAT
+        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_EVTSTAT_NOTIF_CMD.OPCODE],ATAPI_GET_EVTSTAT_NOTIF
+        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_EVTSTAT_NOTIF_CMD.I_LUN],IMMED
+        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_EVTSTAT_NOTIF_CMD.CLREQ],ATAPI_EVTSTAT_MEDSTAT
         MOV     ECX,SIZE ATAPI_MEDSTAT_DATA
-        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_EVTSTAT_NOTIF_CMD.LLENL],CL
+        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_EVTSTAT_NOTIF_CMD.LLENL],CL
         CALL    REQECX
         POP     SI
         AND     AL,AL
@@ -885,7 +910,7 @@ SCINFO:	MOV	EAX,ES:[SI.IOCTL_SCINFO.ADDRESS]
 	MOV	CS:[SECTOR],EAX
 	MOV	CS:[SECCNT],CX
 	MOV	AL,2
-	JMP	READLP
+	JMP	READSU
 
 UPCEAN:	; TODO: test this code
 	MOV	AX,SUBCHAN_FORMAT_CATNO SHL 8
@@ -901,7 +926,6 @@ UPCEAN:	; TODO: test this code
 	LEA	DI,[SI.IOCTL_UPCEAN.UPCEAN]
 	LEA	SI,[UPCBUF.UPC]
 	MOV	CX,SIZE IOCTL_UPCEAN.UPCEAN
-	CLD
 	; The drive gives us ASCII numbers, so lower nibble of each one is a
 	; binary digit (0-9) and the upper nibble is always 3. MSCDEX wants
 	; us to pack the binary digits into seven bytes, with the high-order
@@ -921,7 +945,6 @@ AUDST:	CALL	CHKASTAT
 	MOV	ES:[SI.IOCTL_AUDST.ASTBITS],AX
 	LEA	DI,[SI.IOCTL_AUDST.PLAYSEC]
 	MOV	SI,DX
-	CLD
 	MOVS	DWORD PTR ES:[DI],CS:[SI]	; move PLAYSEC as DWORD
 	MOVS	WORD PTR ES:[DI],CS:[SI]	; move lower WORD of STOPSEC
 	MOVS	BYTE PTR ES:[DI],CS:[SI]	; move third BYTE of STOPSEC
@@ -933,14 +956,14 @@ LDEJECT:; at this point, AX is zero for eject, or 0Ah (i.e. non-zero) for load
 	JC	NREADY
 	PUSH	AX
         CALL    SETUP
-        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_START_STOP_CMD.OPCODE],ATAPI_START_STOP
-        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_START_STOP_CMD.IMMED],IMMED
+        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_START_STOP_CMD.OPCODE],ATAPI_START_STOP
+        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_START_STOP_CMD.IMMED],IMMED
         MOV     ECX,LOEJ
 	POP	AX
 	TEST	AX,AX
 	JZ	@F
 	OR	CL,ST_STOP			; load iff cmd is non-zero
-@@:     MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_START_STOP_CMD.S_LOEJ],ECX
+@@:     MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_START_STOP_CMD.S_LOEJ],ECX
         MOV     CL,0
         CALL    REQECX
         AND     AL,AL
@@ -952,9 +975,9 @@ LOCKDR:	MOVZX	AX,ES:[SI.IOCTL_LOCKDR.DOLOCK]
 	JA	UNKCMD
 	PUSH	AX
         CALL    SETUP
-        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_PREVENT_CMD.OPCODE],ATAPI_PREVENT_REMOVAL
+        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_PREVENT_CMD.OPCODE],ATAPI_PREVENT_REMOVAL
 	; get lock/unlock from stack
-        POP     WORD PTR GS:[CMD_TBL.ACMD][DI.ATAPI_PREVENT_CMD.PREVENT]
+        POP     WORD PTR GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_PREVENT_CMD.PREVENT]
         XOR     ECX,ECX
         CALL    REQECX
         AND     AL,AL
@@ -967,7 +990,7 @@ DORESET:CALL    SETUP
         MOV     DWORD PTR FS:[SI.CMD_HDR.CFL_AWP],FIS_SIZE_REG_H2D AND CFL_FLD
 	; we're sending a SOFTRESET command, which is not a DMA command
 	; so use WORD PTR to zero out FEAT_L
-	MOV	WORD PTR GS:[DI.CMD_TBL.CFIS.COMMAND],ATA_SOFTRESET_CMD
+	MOV	WORD PTR GS:[DI.CMD_TBL.HDR.CFIS.COMMAND],ATA_SOFTRESET_CMD
         CALL    DOIT
         AND     AL,AL	; will be either zero (i.e. success) or ERROR_GENERAL
         JNZ     ERRORX
@@ -987,35 +1010,102 @@ READL:  CALL	CHKASTAT
         MOV     CS:[XFERAD],EAX
         MOV     AX,DS:[BX.REQ_READL.COUNT]
 	TEST	AX,AX
-        JZ      EXIT
+        JZ      DOSEEK
         MOV     CS:[SECCNT],AX
         MOV     AL,DS:[BX.REQ_READL.RDMODE]
-READLP: ; here AL = 0 for cooked, 1 for raw, 2 for subchan
+READSU: ; here AL = 0 for cooked, 1 for raw, 2 for subchan
+	; now decide if we can read directly into dest buffer
+	TEST	BYTE PTR CS:[XFERAD],1
+	JNZ	READLP	; AHCI can only DMA transfer to WORD-aligned addresses
+	; provisionally set up a read packet for the full # sectors
+	MOV	CX,CS:[SECCNT]
+	CALL	MKRDPKT
+	; check if we need to use Virtual DMA Spec
+	; NOTE: at this point, the ES:SI IOCTL pointer, if it exists (only for
+	; "read subchannel"), will no longer be used, so we don't have to do
+	; any PUSH ES when we're using it for VDS stuff
 	PUSH	AX
-	CALL    SETUP
+	MOV	AX,40H	; BIOS Data Area
+	MOV	ES,AX
+	MOV	AL,BYTE PTR ES:[7BH]
+	BT	AX,5	; bit indicating VDS support
 	POP	AX
+	JC	@F
+	; redirect the PRDT to the linear destination address
+	MOVZX	EAX,WORD PTR CS:[XFERAD+0]
+	PUSH	EDX
+	MOVZX	EDX,WORD PTR CS:[XFERAD+2]
+	SHL	EDX,4
+	ADD	EAX,EDX
+	POP	EDX
+        MOV     DWORD PTR GS:[DI.CMD_TBL.PRDT.DBA],EAX
+	CALL	REQECX
+	TEST	AL,AL
+	JNZ	BAD
+	JMP	EXIT
+
+@@:	; we need to use VDS - check if we can lock the region
+	MOV	CS:[EDDS.RSIZE],ECX
+	MOVZX	ECX,WORD PTR CS:[XFERAD+0]
+	MOV	CS:[EDDS.ROFF],ECX
+	MOVZX	ECX,WORD PTR CS:[XFERAD+2]
+	MOV	CS:[EDDS.RSEG],ECX
+	MOV	CS:[EDDS.NAVAIL],PRDT_SIZE
+	PUSH	DI
+	PUSH	AX
+	PUSH	DX
+	MOV	AX,CS
+	MOV	ES,AX
+	LEA	DI,OFFSET EDDS
+	XOR	DX,DX
+	MOV	AX,8105H	; VDS - SCATTER/GATHER LOCK REGION
+	INT	4BH
+	POP	DX
+	POP	AX
+	POP	DI
+	; if it failed, we need to fall back to the looping algorithm below
+	; (the read packet will be recreated from scratch, which is fine)
+	JC	READLP
+	MOV	AX,GS
+	MOV	ES,AX
+	MOV	CX,CS:[EDDS.NUSED]
+	MOV	FS:[SI.CMD_HDR.PRDTL],CX
 	PUSH	SI
-        MOVZX   SI,AL
-	MOV	AL,CS:CMDTAB[SI]
-        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_READ_CMD.OPCODE],AL
-        MOV     EAX,CS:[SECTOR]
-	BSWAP	EAX
-        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_READ_CMD.LBA_BE],EAX
-	; one sector at a time - big-endian so we express as "01 00"
-        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_READ_CMD.LEN_BE],100H
-	CMP	SI,1	; raw read?
-	JB	FLSET	; cooked --> no extra info
-	JA	SCHONLY
-	; for raw read, include absolutely everything:
-	MOV	GS:[CMD_TBL.ACMD][DI.ATAPI_READ_CD_CMD.FLAGS],RD_SYNC OR RD_HDR OR RD_SHDR OR RD_USER OR RD_EDCC
-	JMP	FLSET
-SCHONLY:; select R-W subchannel data only, leave FLAGS zero so no other data
-	; gets transferred
-	MOV	GS:[CMD_TBL.ACMD][DI.ATAPI_READ_CD_CMD.DATASEL],4
-FLSET:  MOVZX	ECX,CS:SECTAB[SI]
-	SHL	ECX,4	; paras to bytes
-	MOV	AX,SI
+	PUSH	DI
+	LEA	SI,[EDDS.REGIONS]
+	LEA	DI,[DI.CMD_TBL.PRDT]
+@@:	MOVS	DWORD PTR ES:[DI.PRDT_ENTRY.DBA],CS:[SI.EDDS_ENTRY.RADDX]
+	XOR	EAX,EAX
+	STOSD	; zero upper DWORD of DBA
+	STOSD	; zero RSV0
+	; we've moved forward four bytes on SI and 12 bytes on DI, so writing
+	; the offsets like this assembles correctly, and makes it a bit clearer
+	; what we're doing...
+	LODS	CS:[SI.EDDS_ENTRY.RSIZE-4]
+	DEC	EAX			; # bytes - 1
+	STOS	ES:[DI.PRDT_ENTRY.DBC_I-12]
+	LOOP	@B
+	; set interrupt flag on the last entry
+        OR      ES:[DI.PRDT_ENTRY.DBC_I-(SIZE PRDT_ENTRY)],DBC_INT
+	POP	DI
 	POP	SI
+	CALL	DOIT
+	TEST	AL,AL
+	PUSHF
+	PUSH	DX
+	MOV	AX,CS
+	MOV	ES,AX
+	LEA	DI,OFFSET EDDS
+	XOR	DX,DX
+	MOV	AX,8106H	; VDS - SCATTER/GATHER UNLOCK REGION
+	INT	4BH
+	POP	DX
+	POPF
+	JNZ	BAD
+	JMP	EXIT
+
+READLP: MOV	CX,1	; one sector at a time!
+	CALL	MKRDPKT
 	PUSH	AX
         CALL    REQECX
         AND     AL,AL
@@ -1040,12 +1130,49 @@ GOOD:   MOV     SI,AX
         ADD     WORD PTR CS:[XFERAD+2],AX	; ready for next sector
 	MOV	AX,SI
         LEA     SI,SECBUF
-        CLD
         REP     MOVS DWORD PTR ES:[DI],CS:[SI]
         INC     DWORD PTR CS:[SECTOR]
         DEC     WORD PTR CS:[SECCNT]
         JZ      EXIT
         JMP     READLP
+
+MKRDPKT:; set up a "read" packet and determine the number of bytes to be read
+	; here AL = 0 for cooked, 1 for raw, 2 for subchan
+	; CX = number of sectors to read
+	; RETURNS: ECX = number of bytes that will be read if command is exec'ed
+	PUSH	AX
+	PUSH	CX
+	CALL    SETUP
+	POP	CX
+	POP	AX
+	PUSH	SI
+        MOVZX   SI,AL
+	MOV	AL,CS:CMDTAB[SI]
+        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_READ_CMD.OPCODE],AL
+        MOV     EAX,CS:[SECTOR]
+	BSWAP	EAX
+        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_READ_CMD.LBA_BE],EAX
+        MOV     BYTE PTR GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_READ_CMD.LEN_BE+0],CH
+        MOV     BYTE PTR GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_READ_CMD.LEN_BE+1],CL
+	CMP	SI,1	; raw read?
+	JB	FLSET	; cooked --> no extra info
+	JA	SCHONLY
+	; for raw read, include absolutely everything:
+	MOV	GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_READ_CD_CMD.FLAGS],RD_SYNC OR RD_HDR OR RD_SHDR OR RD_USER OR RD_EDCC
+	JMP	FLSET
+SCHONLY:; select R-W subchannel data only, leave FLAGS zero so no other data
+	; gets transferred
+	MOV	GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_READ_CD_CMD.DATASEL],4
+FLSET:  MOVZX	AX,CS:SECTAB[SI]
+	SHL	AX,4	; paras to bytes
+	XCHG	CX,DX
+	MUL	DX	; DX:AX becomes total # bytes
+	XCHG	CX,DX	; now it's CX:AX
+	SHL	ECX,10H	; now it's ECX(upper):AX
+	MOV	CX,AX	; now it's ECX
+	MOV	AX,SI
+	POP	SI
+	RET
 
 SEEKL:  CALL	CHKASTAT
 	JC	NREADY
@@ -1058,13 +1185,11 @@ SEEKL:  CALL	CHKASTAT
 @@:     MOV     CS:[SECTOR],EAX
         CMP     DS:[BX.REQ_READL.RDMODE],1
         JA      UNKCMD
-        MOV     EAX,DS:[BX.REQ_READL.ADDRESS]
-        MOV     CS:[XFERAD],EAX
-        CALL	SETUP
-        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_SEEK_CMD.OPCODE],ATAPI_SEEK
+DOSEEK: CALL	SETUP
+        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_SEEK_CMD.OPCODE],ATAPI_SEEK
         MOV     EAX,CS:[SECTOR]
 	BSWAP	EAX
-        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_SEEK_CMD.LBA_BE],EAX
+        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_SEEK_CMD.LBA_BE],EAX
 	XOR	ECX,ECX
 	CALL	REQECX
 	TEST	AL,AL
@@ -1083,13 +1208,13 @@ PLAY:   CMP	WORD PTR DS:[BX.REQ_PLAY.COUNT+2],0
 @@:     MOV     CS:[SECTOR],EAX
 	MOV	CS:[SECCNT],CX
         CALL	SETUP
-        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_PLAY_AUDIO_CMD.OPCODE],ATAPI_PLAY_AUDIO
+        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_PLAY_AUDIO_CMD.OPCODE],ATAPI_PLAY_AUDIO
         MOV     EAX,CS:[SECTOR]
 	BSWAP	EAX
-        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_PLAY_AUDIO_CMD.LBA_BE],EAX
+        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_PLAY_AUDIO_CMD.LBA_BE],EAX
         MOV     AX,CS:[SECCNT]
-        MOV     BYTE PTR GS:[CMD_TBL.ACMD][DI.ATAPI_PLAY_AUDIO_CMD.LEN_BE+0],AH
-        MOV     BYTE PTR GS:[CMD_TBL.ACMD][DI.ATAPI_PLAY_AUDIO_CMD.LEN_BE+1],AL
+        MOV     BYTE PTR GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_PLAY_AUDIO_CMD.LEN_BE+0],AH
+        MOV     BYTE PTR GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_PLAY_AUDIO_CMD.LEN_BE+1],AL
 	XOR	ECX,ECX
 	CALL	REQECX
 	TEST	AL,AL
@@ -1116,7 +1241,7 @@ STOPA:	MOV	AX,(SUBCHAN_FORMAT_CURPOS SHL 8)	; always HSG
 	PUSH	EAX	; save head location to update "next resume sector"
 	; issue the actual pause command
 	CALL	SETUP
-        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_PAUSE_RESM_CMD.OPCODE],ATAPI_PAUSE_RESM
+        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_PAUSE_RESM_CMD.OPCODE],ATAPI_PAUSE_RESM
 	; no need to set RESUME to 0 since the packet is already zeroed out
 	XOR	ECX,ECX
 	CALL	REQECX
@@ -1135,7 +1260,7 @@ REALSTOP:
 	CMP	CL,AUDSTAT_PAUSED
 	JNE	STOPPED	; no need to send any command
 	CALL	SETUP
-        MOV     BYTE PTR GS:[CMD_TBL.ACMD][DI],ATAPI_STOP_PLAY
+        MOV     BYTE PTR GS:[CMD_TBL.HDR.ACMD][DI],ATAPI_STOP_PLAY
 	XOR	ECX,ECX
 	CALL	REQECX
 	TEST	AL,AL
@@ -1151,8 +1276,8 @@ RESM:	CALL	CHKASTAT
 	CMP	CL,AUDSTAT_PAUSED
 	JNE	NREADY
 	CALL	SETUP
-        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_PAUSE_RESM_CMD.OPCODE],ATAPI_PAUSE_RESM
-        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_PAUSE_RESM_CMD.RESUME],1
+        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_PAUSE_RESM_CMD.OPCODE],ATAPI_PAUSE_RESM
+        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_PAUSE_RESM_CMD.RESUME],1
 	XOR	ECX,ECX
 	CALL	REQECX
 	TEST	AL,AL
@@ -1181,24 +1306,24 @@ SETUP:  XOR     AH,AH
 	MOV	WORD PTR FS:[SI.CMD_HDR.CFL_AWP],ISATAPI OR (FIS_SIZE_REG_H2D AND CFL_FLD)
 	MOV	FS:[SI.CMD_HDR.PRDTL],1
         MOV     FS:[SI.CMD_HDR.PRDBC],EAX
-        MOV     GS:[DI.CMD_TBL.CFIS.FISTYPE],FIS_TYPE_REG_H2D
-        MOV     GS:[DI.CMD_TBL.CFIS.PMP_C],CMDBIT
-	MOV	GS:[DI.CMD_TBL.CFIS.COMMAND],ATA_PACKET_CMD
-	MOV	GS:[DI.CMD_TBL.CFIS.FEAT_L],ATA_FEATURE_DMA
+        MOV     GS:[DI.CMD_TBL.HDR.CFIS.FISTYPE],FIS_TYPE_REG_H2D
+        MOV     GS:[DI.CMD_TBL.HDR.CFIS.PMP_C],CMDBIT
+	MOV	GS:[DI.CMD_TBL.HDR.CFIS.COMMAND],ATA_PACKET_CMD
+	MOV	GS:[DI.CMD_TBL.HDR.CFIS.FEAT_L],ATA_FEATURE_DMA
 	; clear device reg, set LBA[23:0] to 0FFFF00H
-        MOV     GS:[DI.CMD_TBL.CFIS.LBAL_DV],0FFFF00H
-        MOV     GS:[DI.CMD_TBL.CFIS.LBAH_FH],EAX
+        MOV     GS:[DI.CMD_TBL.HDR.CFIS.LBAL_DV],0FFFF00H
+        MOV     GS:[DI.CMD_TBL.HDR.CFIS.LBAH_FH],EAX
 	; DWORD PTR to zero out ICC and CONTROL
-        MOV     DWORD PTR GS:[DI.CMD_TBL.CFIS.COUNT],1
+        MOV     DWORD PTR GS:[DI.CMD_TBL.HDR.CFIS.COUNT],1
         MOV     ECX,CS:[PBUFF]
         MOV     DWORD PTR GS:[DI.CMD_TBL.PRDT.DBA],ECX
         MOV     DWORD PTR GS:[DI.CMD_TBL.PRDT.DBA+4],EAX
         MOV     DWORD PTR GS:[DI.CMD_TBL.PRDT.RSV0],EAX
 	; zero out the ATAPI command so caller can fill it in...
-        MOV     DWORD PTR GS:[DI.CMD_TBL.ACMD],EAX
-        MOV     DWORD PTR GS:[DI.CMD_TBL.ACMD+4],EAX
-        MOV     DWORD PTR GS:[DI.CMD_TBL.ACMD+8],EAX
-        MOV     DWORD PTR GS:[DI.CMD_TBL.ACMD+12],EAX
+        MOV     DWORD PTR GS:[DI.CMD_TBL.HDR.ACMD],EAX
+        MOV     DWORD PTR GS:[DI.CMD_TBL.HDR.ACMD+4],EAX
+        MOV     DWORD PTR GS:[DI.CMD_TBL.HDR.ACMD+8],EAX
+        MOV     DWORD PTR GS:[DI.CMD_TBL.HDR.ACMD+12],EAX
         MOV     ECX,EAX
         LEA	AX,[BP.HBA_PRT.IE]
         CALL    PUTHBA
@@ -1223,9 +1348,9 @@ WAITST: LEA	AX,[BP.HBA_PRT.CMD]
         RET
 
 REQSEN: CALL    SETUP
-        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_REQUEST_SENSE_CMD.OPCODE],ATAPI_REQUEST_SENSE
+        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_REQUEST_SENSE_CMD.OPCODE],ATAPI_REQUEST_SENSE
 	MOV	ECX,SIZE ATAPI_REQSEN_DATA
-        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_REQUEST_SENSE_CMD.ALLOCL],CL
+        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_REQUEST_SENSE_CMD.ALLOCL],CL
 	CALL	REQECX
 	TEST	AL,AL
 	JNZ	PROCER
@@ -1245,11 +1370,11 @@ RDTOC:	; read an entry from the CD Table of Contents, in MSF format
 	PUSH	AX
 	CALL	SETUP
         POP	AX
-        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_READ_TOC_CMD.OPCODE],ATAPI_READ_TOC
-        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_READ_TOC_CMD.MSF],ATAPI_SUBCHAN_MSF
-        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_READ_TOC_CMD.TNO],AL
+        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_READ_TOC_CMD.OPCODE],ATAPI_READ_TOC
+        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_READ_TOC_CMD.MSF],ATAPI_SUBCHAN_MSF
+        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_READ_TOC_CMD.TNO],AL
         MOV     ECX,SIZE ATAPI_TOC_DATA
-        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_READ_TOC_CMD.ALLOCLL],CL
+        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_READ_TOC_CMD.ALLOCLL],CL
 REQECX: ; here ECX = number of bytes needed
 	DEC	ECX			; # bytes - 1
         OR      ECX,DBC_INT		; set interrupt flag
@@ -1291,15 +1416,15 @@ RDSUBCH:; read the current subchannel information from the drive
         CALL    SETUP
 	POP	AX
 	POP	ECX
-        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_READ_SUBCHAN_CMD.OPCODE],ATAPI_READ_SUBCHAN
+        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_READ_SUBCHAN_CMD.OPCODE],ATAPI_READ_SUBCHAN
 	; convert a "1" to an "MSF"
 	SHL	AL,ATAPI_SUBCHAN_MSF_BIT
-        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_READ_SUBCHAN_CMD.MSF],AL
-        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_READ_SUBCHAN_CMD.FORMAT],AH
+        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_READ_SUBCHAN_CMD.MSF],AL
+        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_READ_SUBCHAN_CMD.FORMAT],AH
 	TEST	AH,AH
 	JZ	@F
-        MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_READ_SUBCHAN_CMD.SUBQ],ATAPI_SUBCHAN_SUBQ
-@@:     MOV     GS:[CMD_TBL.ACMD][DI.ATAPI_READ_SUBCHAN_CMD.ALLOCLL],CL
+        MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_READ_SUBCHAN_CMD.SUBQ],ATAPI_SUBCHAN_SUBQ
+@@:     MOV     GS:[CMD_TBL.HDR.ACMD][DI.ATAPI_READ_SUBCHAN_CMD.ALLOCLL],CL
         CALL    REQECX
 	TEST	AL,AL
 	JNZ	@F
@@ -1512,6 +1637,7 @@ CAPBUF	LABEL	ATAPI_CAPACITY_DATA
 STATBUF	LABEL	ATAPI_MEDSTAT_DATA
 SENSBUF	LABEL	ATAPI_REQSEN_DATA
 TOCBUF	LABEL	ATAPI_TOC_DATA
+EDDS	LABEL	EXT_DMA_DESC
 
 ; the sector buffer needs to fit within the code segment since we're no longer
 ; using a segment alias to point directly at it...
