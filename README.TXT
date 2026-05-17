@@ -143,6 +143,10 @@ LIMITATIONS
 AHCICDA.SYS will not work with BIOSes that do not activate the AHCI Protocol
 when set to AHCI Mode. Contact Author for further information.
 
+Only DMA-mode data transfer is supported, which shouldn't be a problem for
+SATA devices, but may cause hangs or inconsistent behaviour when using very
+old PIO-only IDE devices via a SATA-IDE adapter.
+
 Not tested with MSCDEX alternatives or with FREEDOS.
 
 Do not use with the AHCI.SYS Driver from HP or Intel.
